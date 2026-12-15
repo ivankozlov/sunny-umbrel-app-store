@@ -488,7 +488,7 @@ Before every enabling commit, run `scripts/check_package.py --release` with
 `SUNNY_PACKAGE_PRIVATE_MARKERS_FILE` pointing to an untracked local file containing
 one actual tailnet hostname, private droplet IP, or VPN domain marker per line.
 
-For the `0.3.0` candidate, `native-security.yml` runs on the standard native
+For each candidate, `native-security.yml` runs on the standard native
 `ubuntu-22.04` and `ubuntu-22.04-arm` GitHub VMs before the publish job can access
 GHCR. `scripts/check_native_release.py` checks host/daemon/image architecture,
 actual image source, offline tests without skips, vault/Argon2, native SSH/Mihomo,
@@ -505,6 +505,9 @@ Native amd64 and arm64 acceptance passed in GitHub run `38212687801` on the
 `0.3.0` source. The published image is pinned by one independently verified OCI
 index digest; both images contain the exact gated app source. The physical owner
 Update and plaintext migration remain separate steps.
+
+The disabled `0.3.1` candidate wraps complete link labels in the rich digest
+More section. It uses the existing vault and collector wire `0.2.1`.
 
 Never overwrite a version tag, use a mutable tag without its digest, or enable the
 app before both the repository and image are available through the explicitly approved

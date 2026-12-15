@@ -368,14 +368,72 @@ class TestBugDigestMoreLinks20261008(unittest.TestCase):
         text = render_digest({"chats": [{"chat": "Клуб", "more": [
             {"text": title, "ref": n} for n, title in enumerate(titles, 1)]}]},
             SOURCES, layout=self.RICH)
-        line = next(row for row in text.split("\n") if row.startswith("__Ещё:__"))
-        links = re.findall(r"\[([^\]]+)\]\((https://t\.me/c/1/\d+)\)", line)
-        visible = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", line).replace("__", "")
-        self.assertLessEqual(len(visible), 160)
+        lines = [row for row in text.split("\n") if row.startswith("__Ещё:__") or row.startswith("[")]
+        links = [link for line in lines for link in re.findall(
+            r"\[([^\]]+)\]\((https://t\.me/c/1/\d+)\)", line)]
         self.assertEqual(len(links), 3)
-        self.assertTrue(links[-1][0].endswith("…"))
-        self.assertEqual(re.sub(r"\[[^\]]+\]\([^)]+\)", "", line.split(" ", 1)[1])
-                         .replace("; ", ""), "")
+        self.assertFalse(any(label.endswith("…") for label, _url in links))
+        for line in lines:
+            visible = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", line).replace("__", "")
+            self.assertLessEqual(len(visible), 160)
+
+    def test_more_never_adds_a_partly_truncated_link(self):
+        import re
+        titles = [
+            "Первая важная деталь о сделке и её последствиях сегодня",
+            "Вторая важная деталь о сроках и условиях запуска проекта",
+            "Третья важная деталь о команде и дальнейших шагах компании",
+        ]
+        text = render_digest({"chats": [{"chat": "Клуб", "more": [
+            {"text": title, "ref": number}
+            for number, title in enumerate(titles, 1)
+        ]}]}, SOURCES, layout=self.RICH)
+        lines = [row for row in text.split("\n") if row.startswith("__Ещё:__") or row.startswith("[")]
+        joined = "\n".join(lines)
+        self.assertIn(f"[{titles[0]}](https://t.me/c/1/101)", joined)
+        self.assertIn(f"[{titles[1]}](https://t.me/c/1/102)", joined)
+        self.assertIn(f"[{titles[2]}](https://t.me/c/1/103)", joined)
+        for line in lines:
+            visible = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", line).replace("__", "")
+            self.assertLessEqual(len(visible), 160)
+
+    def test_all_low_long_first_item_has_its_own_line(self):
+        title = "Существенный заголовок " * 3
+        note = "важная деталь " * 6 + " !!"
+        label = " ".join((title.strip() + " — " + note.strip()).split())
+        self.assertGreater(len(label), 160 - len("Ещё: "))
+        self.assertLessEqual(len(label), 160)
+        text = render_digest({"chats": [{"chat": "Клуб", "links": [{
+            "title": title, "note": note, "ref": 1, "importance": "low",
+        }]}]}, SOURCES, layout=self.RICH)
+        self.assertIn("**🏛 Клуб**\n__Ещё:__\n", text)
+        self.assertIn(f"[{label}](https://t.me/c/1/101)", text)
+
+    def test_oversize_first_item_keeps_fitting_following_link(self):
+        title = "Существенный заголовок " * 3
+        note = "важная деталь " * 6 + " !!"
+        label = " ".join((title.strip() + " — " + note.strip()).split())
+        following = "Полный заголовок следующей существенной темы"
+        text = render_digest({"chats": [{"chat": "Клуб", "links": [{
+            "title": title, "note": note, "ref": 1, "importance": "low",
+        }], "more": [{"text": following, "ref": 2}]}]}, SOURCES, layout=self.RICH)
+        self.assertIn(f"[{label}](https://t.me/c/1/101)", text)
+        self.assertIn(f"[{following}](https://t.me/c/1/102)", text)
+
+    def test_valid_title_and_note_wider_than_a_line_keep_every_word_and_source(self):
+        import re
+        title, note = 'З' * 70, 'Д' * 100
+        text = render_digest({"chats": [{"chat": "Клуб", "links": [{
+            "title": title,
+            "note": note,
+            "ref": 1,
+            "importance": "low",
+        }]}]}, SOURCES, layout=self.RICH)
+        links = re.findall(r'\[([^\]]+)\]\((https://t.me/c/1/101)\)', text)
+        self.assertGreater(len(links), 1)
+        self.assertEqual(' '.join(label for label, _ in links), title + ' — ' + note)
+        self.assertTrue(all(len(label) <= 160 for label, _ in links))
+        self.assertNotIn('ещё 1 пункт — в чате', text)
 
     def test_more_text_cannot_inject_link(self):
         text = render_digest({"chats": [{"chat": "Клуб", "more": [

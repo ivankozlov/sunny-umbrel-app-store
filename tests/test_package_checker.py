@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -323,7 +324,7 @@ class TestBugNativePackageFixture20261020(unittest.TestCase):
             # the real public files into a separate frozen context.
             with mock.patch.object(check_native_release, "command", side_effect=git_inventory):
                 manifest = check_native_release.freeze(ROOT, context)
-            self.assertEqual(manifest["unittest_count"], 523)
+            self.assertEqual(manifest["unittest_count"], 528)
             check_native_release.audit_context(context)
             self.assertTrue((context / "CLAUDE.md").is_symlink())
             self.assertEqual((context / "CLAUDE.md").readlink(), Path("AGENTS.md"))
@@ -342,6 +343,61 @@ class TestBugNativePackageFixture20261020(unittest.TestCase):
             (context / "CLAUDE.md").symlink_to("README.md")
             with self.assertRaisesRegex(RuntimeError, "native gate context changed"):
                 check_native_release.audit_context(context)
+
+
+class TestBugNativeDockerCleanup20261215(unittest.TestCase):
+    """Docker 29 changed inspect diagnostics for an absent object."""
+
+    def test_cleanup_requires_successful_empty_full_id_and_label_listings(self):
+        scope, cid, network = "sunny-native-release-fixture", "a" * 64, "b" * 64
+        image = "sha256:" + "c" * 64
+        labels = {"sunny.native-release": scope}
+        label = "label=sunny.native-release=" + scope
+        containers = ("docker", "ps", "--all", "--quiet", "--no-trunc", "--filter")
+        networks = ("docker", "network", "ls", "--quiet", "--no-trunc", "--filter")
+        for scenario in ("absent", "container remains", "network remains", "daemon error", "short ID"):
+            with self.subTest(scenario=scenario):
+                gate = check_native_release.DockerGate(image, scope)
+                gate.containers = [cid]
+                gate.network = network
+                replies = {
+                    containers + (label,): iter([cid[:12] if scenario == "short ID" else cid, ""]),
+                    ("docker", "inspect", cid): iter([json.dumps([{
+                        "Id": cid, "Image": image, "Config": {"Labels": labels}, "Name": "/" + scope + "-serve-1000",
+                    }])]),
+                    ("docker", "rm", "-f", cid): iter([""]),
+                    containers + ("id=" + cid,): iter([cid if scenario == "container remains" else ""]),
+                    networks + (label,): iter([network, ""]),
+                    ("docker", "network", "inspect", network): iter([json.dumps([{
+                        "Id": network, "Name": scope, "Labels": labels, "Containers": {},
+                    }])]),
+                    ("docker", "network", "rm", network): iter([""]),
+                    networks + ("id=" + network,): iter([network if scenario == "network remains" else ""]),
+                }
+
+                def run(args, *, check, **_kwargs):
+                    self.assertTrue(check)
+                    if scenario == "daemon error" and args == containers + ("id=" + cid,):
+                        raise subprocess.CalledProcessError(1, args, output="", stderr="daemon unavailable")
+                    return subprocess.CompletedProcess(args, 0, stdout=next(replies[args]), stderr="")
+
+                output = io.StringIO()
+                with mock.patch.object(check_native_release.subprocess, "run", side_effect=run), \
+                        contextlib.redirect_stdout(output):
+                    if scenario == "absent":
+                        gate.cleanup()
+                        self.assertEqual(output.getvalue().count("NATIVE RELEASE CLEANUP: PASS"), 1)
+                        self.assertTrue(all(next(reply, None) is None for reply in replies.values()))
+                    elif scenario == "daemon error":
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            gate.cleanup()
+                    else:
+                        reason = "container ID differs" if scenario == "short ID" else scenario.replace(
+                            "container remains", "container ID remains")
+                        with self.assertRaisesRegex(RuntimeError, reason):
+                            gate.cleanup()
+                if scenario != "absent":
+                    self.assertEqual(output.getvalue(), "")
 
 
 class TestPackageRoleLayoutGuard(unittest.TestCase):

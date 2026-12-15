@@ -1,9 +1,9 @@
 manifestVersion: 1
 id: sunny-personal-digest
-disabled: false
+disabled: true
 category: automation
 name: Sunny Personal Chats
-version: "0.3.0"
+version: "0.3.1"
 tagline: One daily digest and morning read receipts for selected chats
 description: >-
   Resolves message links for only the explicitly selected Telegram groups.
@@ -26,12 +26,13 @@ description: >-
   only after a public multi-architecture GHCR image has been published, verified,
   and pinned by immutable digest.
 releaseNotes: >-
-  Encrypted vault, separate guardian/model/web roles,
-  passkey-bound administrative operations and manual unlock after guardian
-  restart. Existing data requires explicitly confirmed migration; rollback
-  to plaintext is unsupported. Native amd64/arm64 security acceptance passed.
-  Before Update, prepare role directories and configure the fixed HTTPS origin;
-  the owner must register a passkey and explicitly confirm migration.
+  Complete link labels in the “More” section of the rich digest: items wrap
+  onto another line instead of ending mid-sentence. Security candidate:
+  encrypted vault, separate guardian/model/web roles, passkey-bound administrative
+  operations and manual unlock after guardian restart. Migrating plaintext data
+  requires explicit confirmation. Rollback to plaintext is unsupported.
+  Installation remains disabled pending Linux, HTTPS, owner-passkey and
+  immutable multi-architecture release acceptance.
   The collector wire protocol remains 0.2.1.
 developer: Ivan Kozlov
 website: https://github.com/ivankozlov/sunny-umbrel-app-store

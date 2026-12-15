@@ -15,6 +15,7 @@ URL или из `[Сообщение](…)`, и режет выпуск по п�
 from __future__ import annotations
 
 import re
+import textwrap
 import unicodedata
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
@@ -378,20 +379,42 @@ def _more_line(entries: List[Tuple[str, Optional[str]]],
     if not rich:
         return clean("Ещё: " + "; ".join(title for title, _url in entries),
                      MORE_LINE_LIMIT)
+    lines: List[str] = []
     parts: List[str] = []
+    prefix = "__Ещё:__ "
     room = MORE_LINE_LIMIT - len("Ещё: ")
     for title, url in entries:
-        room -= 2 if parts else 0
-        if room < 8:
-            break
-        label = clean(title, room)
-        if not label:
+        # Заголовок и note по отдельности валидны, но вместе бывают >160.
+        # Сохраняем весь текст: каждая часть ведёт на тот же исходный пост.
+        if len(title) > MORE_LINE_LIMIT:
+            if parts:
+                lines.append(prefix + "; ".join(parts))
+            elif prefix:
+                lines.append(prefix.rstrip())
+            for label in textwrap.wrap(title, MORE_LINE_LIMIT, break_on_hyphens=False):
+                lines.append(f"[{label}]({url})" if url else f"__{label}__")
+            prefix, parts, room = "", [], MORE_LINE_LIMIT
             continue
-        room -= len(label)
-        parts.append(f"[{label}]({url})" if url else f"__{label}__")
-        if label != title:
-            break
-    return "__Ещё:__ " + "; ".join(parts) if parts else ""
+        separator = 2 if parts else 0
+        # Заголовок ссылки нельзя обрывать: «…больше» скрывает как раз
+        # существенное продолжение. Если целый пункт не влезает рядом с
+        # префиксом или предыдущими, переносим его на новую строку.
+        if len(title) + separator > room:
+            if parts:
+                lines.append(prefix + "; ".join(parts))
+                prefix = ""
+                parts = []
+                room = MORE_LINE_LIMIT
+            elif prefix:
+                lines.append(prefix.rstrip())
+                prefix = ""
+                room = MORE_LINE_LIMIT
+            separator = 0
+        room -= separator + len(title)
+        parts.append(f"[{title}]({url})" if url else f"__{title}__")
+    if parts:
+        lines.append(prefix + "; ".join(parts))
+    return "\n".join(lines)
 
 
 def _link_label(url: str) -> str:

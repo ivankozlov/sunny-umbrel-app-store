@@ -381,12 +381,12 @@ content, receiver keys, or rendered runtime configuration.
   importance action/high, at most 2 per chat, ordered by code; chat sections in the
   locked chat order, heading "<emoji> <name> · N" glued to its first topic (no blank
   line, so the Sunny splitter can never leave it dangling); at most 4 topics per
-  chat, overflow and `low` go to one "Ещё:" line; topic block "▸|⚡ title", one
+  chat, overflow and `low` go to the "Ещё:" block; topic block "▸|⚡ title", one
   summary line, material lines, "+N ссылок", `[Сообщение](…)`, no blank lines
   inside; chats of kind news render a one-line-per-item feed (max 8, "+ ещё N
   новостей — в канале", a picked material stays before the permalink because TNN
   deletes posts after a day); a chat with only minor items renders its heading
-  and one "Ещё" line, never silence — an all-low day must not become "nothing
+  and the "Ещё" block, never silence — an all-low day must not become "nothing
   notable" or a false `empty_recovered`; chats with nothing render only in "💤 Без
   важного". Model chat names are matched case/space/punctuation-insensitively and
   one entry is never shown under two chats; a topic `id` repeated in the issue is
@@ -423,8 +423,9 @@ content, receiver keys, or rendered runtime configuration.
   `[title](permalink)` of its source message; the model returns `more` as
   `{"text", "ref"}` (a bare string is still accepted and stays plain). The target is only the
   code-built source permalink, never a material URL: a chat member sets that target, and the
-  title label would hide its host. The 160-character budget counts visible text, never the
-  markup, so truncation cannot cut a link apart. Tier A keeps the plain line.
+  title label would hide its host. Each line allows up to 160 visible characters.
+  Items that exceed the space on the current line move to the next line. A longer
+  title and note wrap across links to the same source. Tier A keeps the plain line.
 - Every chat returning empty lists is an answer, not a failure — the prompt
   explicitly allows "nothing notable today", and the issue then says so in one
   line. An empty `chats` array is a failure: the model walked no chat at all.

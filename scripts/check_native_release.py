@@ -91,7 +91,7 @@ def freeze(source, output):
         target.chmod(0o644)
         hashes[name] = hashlib.sha256(blob).hexdigest()
     manifest = {"format": 1, "source_commit": command("git", "-C", str(source),
-                "rev-parse", "HEAD").strip(), "unittest_count": 523,
+                "rev-parse", "HEAD").strip(), "unittest_count": 528,
                 "files": hashes, "links": links}
     (output / "probe-manifest.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
     (output / "probe-manifest.json").chmod(0o644)
@@ -137,7 +137,7 @@ def audit_native(context, architecture, uid, *, bridge=False):
     manifest = audit_context(context)
     if (os.getuid() != uid or uid not in (1000, 1001)
             or Path(sunny_digest.__file__).resolve().parent != Path("/app/src/sunny_digest")
-            or (APP_VERSION, COLLECTOR_VERSION) != ("0.3.0", "0.2.1")):
+            or (APP_VERSION, COLLECTOR_VERSION) != ("0.3.1", "0.2.1")):
         raise RuntimeError("production image/role differs")
     audit_image(manifest, Path("/app/src"), Path("/app/requirements.txt"))
     audit_process(Path("/proc/self/status").read_text(), Path("/proc/self/limits").read_text(), uid)
@@ -331,37 +331,42 @@ class DockerGate:
         return cid
 
     def cleanup(self):
+        label = "label=sunny.native-release=" + self.scope
         ids = command("docker", "ps", "--all", "--quiet", "--no-trunc", "--filter",
-                      "label=sunny.native-release=" + self.scope).splitlines()
+                      label).splitlines()
         for cid in set(ids) | set(self.containers):
+            if not re.fullmatch(r"[0-9a-f]{64}", cid):
+                raise RuntimeError("native cleanup container ID differs")
             rows = json.loads(command("docker", "inspect", cid))
             if (len(rows) != 1 or rows[0]["Id"] != cid or rows[0]["Image"] != self.image
                     or rows[0]["Config"]["Labels"].get("sunny.native-release") != self.scope
                     or not rows[0]["Name"].startswith("/" + self.scope + "-")):
                 raise RuntimeError("refusing cleanup of an unowned container")
             command("docker", "rm", "-f", cid)
-        if command("docker", "ps", "--all", "--quiet", "--filter", "label=sunny.native-release=" + self.scope).strip():
+        if command("docker", "ps", "--all", "--quiet", "--no-trunc", "--filter", label).strip():
             raise RuntimeError("native containers remain")
         for cid in self.containers:
-            probe = subprocess.run(["docker", "inspect", cid], capture_output=True, text=True, timeout=30)
-            if probe.returncode == 0 or "No such object" not in probe.stderr:
-                raise RuntimeError("saved native container ID remains or cannot be checked")
+            # Absence requires a successful listing. Inspect error text varies
+            # with Docker versions and also reports daemon failures.
+            if command("docker", "ps", "--all", "--quiet", "--no-trunc", "--filter", "id=" + cid).strip():
+                raise RuntimeError("saved native container ID remains")
         networks = command("docker", "network", "ls", "--quiet", "--no-trunc", "--filter",
-                           "label=sunny.native-release=" + self.scope).splitlines()
+                           label).splitlines()
         if self.network and networks != [self.network]:
             raise RuntimeError("saved native network identity differs")
         if len(networks) > 1:
             raise RuntimeError("unexpected extra native network")
         for network in networks:
+            if not re.fullmatch(r"[0-9a-f]{64}", network):
+                raise RuntimeError("native cleanup network ID differs")
             rows = json.loads(command("docker", "network", "inspect", network))
             if (len(rows) != 1 or rows[0]["Id"] != network or rows[0]["Name"] != self.scope
                     or rows[0]["Labels"].get("sunny.native-release") != self.scope or rows[0]["Containers"]):
                 raise RuntimeError("refusing cleanup of an unowned network")
             command("docker", "network", "rm", network)
-            probe = subprocess.run(["docker", "network", "inspect", network], capture_output=True, text=True, timeout=30)
-            if probe.returncode == 0 or "not found" not in probe.stderr.lower():
-                raise RuntimeError("saved native network remains or cannot be checked")
-        if command("docker", "network", "ls", "--quiet", "--filter", "label=sunny.native-release=" + self.scope).strip():
+            if command("docker", "network", "ls", "--quiet", "--no-trunc", "--filter", "id=" + network).strip():
+                raise RuntimeError("saved native network remains")
+        if command("docker", "network", "ls", "--quiet", "--no-trunc", "--filter", label).strip():
             raise RuntimeError("native network remains")
         print("NATIVE RELEASE CLEANUP: PASS (saved IDs and unique labels absent)", flush=True)
 
@@ -402,10 +407,11 @@ def host_gate(args):
             # Random test-only values. Read access is confined to this temporary CI fixture.
             (access_dir / "access.json").write_text(json.dumps(access))
             (access_dir / "access.json").chmod(0o644)
-            gate.network = command("docker", "network", "create", "--label", "sunny.native-release=" + scope,
+            network = command("docker", "network", "create", "--label", "sunny.native-release=" + scope,
                 "--opt", "com.docker.network.bridge.enable_ip_masquerade=false", scope).strip()
-            if not re.fullmatch(r"[0-9a-f]{64}", gate.network):
+            if not re.fullmatch(r"[0-9a-f]{64}", network):
                 raise RuntimeError("native network ID differs")
+            gate.network = network
             cid = gate.create(context, "serve", 1000, access=access_dir)
             command("docker", "start", cid)
             ports = json.loads(command("docker", "inspect", cid))[0]["NetworkSettings"]["Ports"]["8080/tcp"]
