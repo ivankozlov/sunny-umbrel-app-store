@@ -4864,6 +4864,29 @@ class TestBugDigestExtendedChat20260825(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(TITLES[1], text.split("\n\n")[0])
             self.assertIn("Общий дайджест", text)
 
+    async def test_empty_issue_preserves_gap_until_text_warning_is_possible(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = make_paths(Path(temporary))
+            seed_locked(paths, watch_phase="active")
+            cursors = {CHAT_IDS[0]: 900, CHAT_IDS[1]: 100}
+            seed_digest_ack(paths, digest_date="2026-08-03", cursors=cursors)
+            gateway = FakeGateway(paths)
+            gateway.boundary = {CHAT_IDS[0]: 1500, CHAT_IDS[1]: 100}
+            gateway.fetches = {
+                CHAT_IDS[0]: FetchResult(1600, []),
+                CHAT_IDS[1]: FetchResult(110, []),
+            }
+            transport = FakeTransport(paths, self._second_issue(cursors))
+
+            result = await collector_for(paths, gateway, transport).run_once()
+
+            self.assertEqual(result["last_result"], "uploaded_digest")
+            payload = transport.digest_uploads[0]
+            self.assertTrue(payload["empty"])
+            self.assertEqual(payload["digest"], "")
+            self.assertEqual([row["through_message_id"] for row in payload["chat_ranges"]],
+                             [900, 110])
+
     async def test_first_issue_of_a_chat_announces_nothing(self):
         with tempfile.TemporaryDirectory() as temporary:
             paths = make_paths(Path(temporary))
@@ -5249,6 +5272,109 @@ class TestBugDigestFairPromptBudget20260927(unittest.IsolatedAsyncioTestCase):
                 len(render_digest_prompt(selected).encode("utf-8")),
                 MAX_PROMPT_BYTES,
             )
+
+    async def test_daily_batch_limit_reports_and_preserves_unsubmitted_tail(self):
+        with tempfile.TemporaryDirectory() as temporary, patch(
+                "sunny_digest.guardian_engine.MAX_DAILY_DIGEST_BATCHES", 2):
+            paths = make_paths(Path(temporary))
+            seed_locked(paths, watch_phase="active")
+            busy_id, other_busy_id = CHAT_IDS
+            rows = [
+                SimpleNamespace(id=index, peer_id=busy_id, date=NOW,
+                                message=f"marker-{index} " + "x" * 1400,
+                                sender_id=7, sender=None, post_author=None,
+                                entities=[])
+                for index in range(1, 151)
+            ]
+            second_rows = [SimpleNamespace(**{**vars(row), "peer_id": other_busy_id})
+                           for row in rows]
+            gateway = self._selector_gateway({busy_id: rows, other_busy_id: second_rows})
+            transport = FakeTransport(paths, gate(digest_due=True))
+            digest_calls = []
+            collector = collector_for(paths, gateway, transport, digest_calls)
+
+            record_digest = collector.digest_function
+
+            async def no_notable_items(chats, model, key, revoked, *rest):
+                await record_digest(chats, model, key, revoked, *rest)
+                answer = {"chats": [{"chat": chat.title, "topics": []} for chat in chats]}
+                return DigestText("Нет важных тем", None, model=model, answer=answer)
+
+            collector.digest_function = no_notable_items
+            result = await collector.run_once()
+
+            self.assertEqual(result["last_result"], "uploaded_digest")
+            self.assertEqual(len(digest_calls), 2)
+            self.assertEqual({chat.title for chat in digest_calls[1][0]}, set(TITLES))
+            payload = transport.digest_uploads[0]
+            self.assertIn("Не все сообщения проанализированы", payload["digest"])
+            for index, title in enumerate(TITLES):
+                included = [message.message_id for call in digest_calls
+                            for chat in call[0] if chat.title == title for message in chat.messages]
+                self.assertLess(len(included), len(rows))
+                self.assertEqual(included, list(range(1, len(included) + 1)))
+                self.assertEqual(payload["chat_ranges"][index]["through_message_id"], included[-1])
+
+    async def test_daily_input_continues_across_model_batches(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = make_paths(Path(temporary))
+            seed_locked(paths, watch_phase="active")
+            busy_id, quiet_id = CHAT_IDS
+            rows = [
+                SimpleNamespace(id=index, peer_id=busy_id, date=NOW,
+                                message=f"marker-{index} " + "x" * 1400,
+                                sender_id=index, post_author=None,
+                                sender=SimpleNamespace(first_name=f"Автор {index}"),
+                                entities=[])
+                for index in range(1, 151)
+            ]
+            gateway = self._selector_gateway({busy_id: rows, quiet_id: []})
+            transport = FakeTransport(paths, gate(digest_due=True))
+            digest_calls = []
+            collector = collector_for(paths, gateway, transport, digest_calls)
+
+            record_digest = collector.digest_function
+
+            async def answer_batch(chats, model, key, revoked, *rest):
+                await record_digest(chats, model, key, revoked, *rest)
+                number = len(digest_calls)
+                topics = [] if number == 1 else [{
+                    "id": "reused", "title": f"Тема из части {number} от Participant-1",
+                    "importance": "high", "refs": [1],
+                }]
+                usage = {"prompt_tokens": 60, "completion_tokens": 10,
+                         "reasoning_tokens": None, "cost": 0 if number == 1 else 2,
+                         "upstream_cost": 1 if number == 1 else 0}
+                return DigestText("Отдельная шапка", usage, model=model, answer={
+                    "chats": [{"chat": chats[0].title, "topics": topics}]
+                })
+
+            collector.digest_function = answer_batch
+            result = await collector.run_once()
+
+            self.assertEqual(result["last_result"], "uploaded_digest")
+            self.assertGreater(len(digest_calls), 1)
+            self.assertEqual([
+                message.message_id
+                for call in digest_calls for chat in call[0] for message in chat.messages
+            ], list(range(1, 151)))
+            for call in digest_calls:
+                self.assertLessEqual(len(render_digest_prompt(call[0]).encode()), MAX_PROMPT_BYTES)
+            self.assertEqual(len(transport.digest_uploads), 1)
+            payload = transport.digest_uploads[0]
+            self.assertNotIn("Отдельная шапка", payload["digest"])
+            self.assertEqual(payload["digest"].count("Чаты ·"), 1)
+            second_batch = digest_calls[1][0][0]
+            self.assertIn(f"{second_batch.link_prefix}/{second_batch.messages[0].message_id}",
+                          payload["digest"])
+            author_id = second_batch.messages[0].message_id
+            self.assertIn(f"Тема из части 2 от Автор {author_id}", payload["digest"])
+            self.assertNotIn("Participant-1", payload["digest"])
+            self.assertEqual(payload["llm_usage"]["cost"], 1 + 2 * (len(digest_calls) - 1))
+            self.assertEqual(payload["llm_usage"]["prompt_tokens"], 60 * len(digest_calls))
+            busy_range = payload["chat_ranges"][0]
+            self.assertEqual(busy_range["message_count"], 150)
+            self.assertEqual(busy_range["through_message_id"], 150)
 
     def test_render_budget_counts_newline_between_chat_rows_exactly(self):
         first = self._message(1, "первый")

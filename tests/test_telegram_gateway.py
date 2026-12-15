@@ -14,7 +14,7 @@ from sunny_digest.telegram_gateway import (
     TelethonGateway,
     parse_message_link,
 )
-from sunny_digest.version import MAX_PROMPT_BYTES, MAX_SCAN_MESSAGES
+from sunny_digest.version import MAX_PROMPT_BYTES
 
 
 CHAT_ID = -1_000_000_100_123
@@ -468,7 +468,7 @@ class TelegramFetchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.get_calls[0][1], {"limit": 1, "offset_date": CUTOFF})
         self.assertEqual(client.iter_calls[0][1], {
             "min_id": 0, "max_id": 6, "reverse": True,
-            "limit": MAX_SCAN_MESSAGES,
+            "limit": None,
         })
         self.assertNotIn("offset_date", client.iter_calls[0][1])
 
@@ -496,15 +496,18 @@ class TelegramFetchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row.message_id for row in result.messages], [4, 5])
         self.assertEqual(result.through_message_id, 5)
 
-    async def test_bounded_scan_advances_only_to_last_fully_viewed_id(self):
-        total = MAX_SCAN_MESSAGES + 5
-        client = FakeClient(
-            [message(i, text="") for i in range(1, total + 1)], upper_id=total)
+    async def test_scan_reaches_text_beyond_thousand_empty_rows(self):
+        total = 1005
+        rows = [message(i, text="") for i in range(1, total)]
+        rows.append(message(total, text="daily tail"))
+        rows.append(message(total + 1, text="after cutoff"))
+        client = FakeClient(rows, upper_id=total)
         gateway = GatewayUnderTest(client)
         result = await gateway.fetch(
             "session", PeerSpec("channel", 100123, 998877), CHAT_ID, 0, CUTOFF)
-        self.assertEqual(result.messages, [])
-        self.assertEqual(result.through_message_id, MAX_SCAN_MESSAGES)
+        self.assertEqual([row.message_id for row in result.messages], [total])
+        self.assertEqual(result.through_message_id, total)
+        self.assertFalse(result.budget_exhausted)
 
     async def test_no_message_at_cutoff_does_not_iterate(self):
         client = FakeClient([], upper_id=None)

@@ -32,7 +32,8 @@ from .layout import (
     DIGEST_STYLE_SCHEMA, validate_chat_display, validate_chat_display_row,
 )
 from .openrouter import (
-    FALLBACK_MODEL_LABEL, OpenRouterError, create_digest, failure_label,
+    FALLBACK_MODEL_LABEL, OpenRouterError, create_digest,
+    failure_label, render_digest_batches,
 )
 from .prompting import (
     PROMPT_PREFIX_BYTES,
@@ -108,6 +109,8 @@ KEYGEN_TIMEOUT_S = 30
 # воркер ограничен WORKER_TIMEOUT_S (210 с с 04.10.2026), общий предел
 # покрывает оба с запасом на запуск процессов.
 OPENROUTER_TIMEOUT_S = 450
+# A bounded number of prompts also bounds the paid work for one attempt.
+MAX_DAILY_DIGEST_BATCHES = 4
 # Пометка в начале выпуска: Иван должен знать, что пересказ сделала не та
 # модель, что обычно, и почему.
 FALLBACK_DIGEST_NOTE = (
@@ -2789,6 +2792,7 @@ class Collector:
         digest_chats: List[DigestChat] = []
         ranges: List[Dict[str, int]] = []
         skipped: List[tuple] = []
+        skipped_chats: set[int] = set()
         selected_messages: Dict[int, List[Any]] = {}
         # Первый проход всегда даёт всем чатам одинаковую долю. Только потом
         # свободное место тихих чатов возвращается тем, кого реально
@@ -2826,6 +2830,7 @@ class Collector:
                 # пропущенное — это его прежняя история, и предупреждать не о
                 # чем.
                 skipped.append((chat["title"], start + 1, effective))
+                skipped_chats.add(chat["chat_id"])
             await self._assert_active(
                 revoked, source_id, chat_ids,
                 self._generated_at(gate, gate_received_mono),
@@ -2892,6 +2897,8 @@ class Collector:
             - inter_chat_newlines - refill_inter_chat_newlines
             - deferred_chat_count * per_chat_row_budget
         )
+        remaining_ranges = {index: (chat, peer)
+                            for index, chat, peer in budget_exhausted}
         if budget_exhausted:
             refill_share = max(0, free_rows) // len(budget_exhausted)
             for range_index, chat, peer in budget_exhausted:
@@ -2919,6 +2926,7 @@ class Collector:
                         session, peer, chat["chat_id"], before, cutoff,
                         not_before_at=not_before, max_prompt_bytes=refill_budget,
                         chat_title=chat["title"], prefix_messages=existing,
+                        defer_oversized_first=(refill_budget < MAX_PROMPT_BYTES),
                     ),
                     TELEGRAM_FETCH_TIMEOUT_S,
                 )
@@ -2930,6 +2938,8 @@ class Collector:
                     raise RuntimeError("Telegram digest cursor moved backwards")
                 ranges[range_index]["through_message_id"] = refill.through_message_id
                 ranges[range_index]["message_count"] += len(refill.messages)
+                if not refill.budget_exhausted:
+                    del remaining_ranges[range_index]
                 if refill.messages:
                     if existing:
                         existing.extend(refill.messages)
@@ -2941,65 +2951,155 @@ class Collector:
                             supergroup_link_prefix(chat["chat_id"]),
                         ))
 
-        if digest_chats:
-            # Guard is deliberately exact rather than inferred from the
-            # allocator: a future row-format change must fail closed here.
-            render_digest_prompt(digest_chats)
+        async def assert_digest_window(operation: str) -> None:
+            now = self._generated_at(gate, gate_received_mono)
+            await self._assert_active(revoked, source_id, chat_ids, now)
+            if self._generated_at(gate, gate_received_mono) >= parse_utc(
+                    gate["digest"]["accept_until"], "accept_until"):
+                raise RuntimeError(f"digest {operation} exceeded receiver window")
 
-        total = sum(row["message_count"] for row in ranges)
+        async def before_fallback() -> None:
+            await assert_digest_window("fallback")
+
+        async def fetch_next_batch() -> List[DigestChat]:
+            selected: Dict[int, List[Any]] = {}
+            indices = list(remaining_ranges)
+            available = MAX_PROMPT_BYTES - PROMPT_PREFIX_BYTES - len(indices) + 1
+
+            async def fetch_more(index: int, share: int) -> None:
+                nonlocal available
+                chat, peer = remaining_ranges[index]
+                prefix = selected.get(index, [])
+                current_size = prompt_size(prefix, chat["title"])
+                await assert_digest_window("fetch")
+                atomic_write_bytes(self.paths.heartbeat, b"ok\n", 0o600)
+                cursor = ranges[index]["through_message_id"]
+                fetched = await self._bounded_external(
+                    gateway.fetch(
+                        session, peer, chat["chat_id"], cursor, cutoff,
+                        not_before_at=not_before, max_prompt_bytes=current_size + share,
+                        chat_title=chat["title"], prefix_messages=prefix,
+                        defer_oversized_first=(current_size + share < MAX_PROMPT_BYTES),
+                    ),
+                    TELEGRAM_FETCH_TIMEOUT_S,
+                )
+                await assert_digest_window("fetch")
+                if fetched.through_message_id < cursor:
+                    raise RuntimeError("Telegram digest cursor moved backwards")
+                ranges[index]["through_message_id"] = fetched.through_message_id
+                ranges[index]["message_count"] += len(fetched.messages)
+                if not fetched.budget_exhausted:
+                    del remaining_ranges[index]
+                if fetched.messages:
+                    selected[index] = prefix + fetched.messages
+                    available -= prompt_size(selected[index], chat["title"]) - current_size
+
+            # Repeat the fair first pass. Share unused space only among the
+            # chats that still have text left.
+            fair_share = available // len(indices)
+            for index in indices:
+                await fetch_more(index, fair_share)
+            unfinished = list(remaining_ranges)
+            if unfinished and not selected:
+                # Even the first row can exceed a fair share. Give it a full
+                # batch and leave the other cursors where they are.
+                await fetch_more(unfinished[0], MAX_PROMPT_BYTES - PROMPT_PREFIX_BYTES)
+                if unfinished[0] in remaining_ranges:
+                    remaining_ranges[unfinished[0]] = remaining_ranges.pop(unfinished[0])
+            elif unfinished:
+                extra = available // len(unfinished)
+                if extra:
+                    for index in unfinished:
+                        await fetch_more(index, extra)
+            return [DigestChat(chats[index]["title"], selected[index],
+                               supergroup_link_prefix(chats[index]["chat_id"]))
+                    for index in indices if index in selected]
+
+        digest = ""
         llm_usage = None
         model_used = settings["openrouter_model"]
-        if total == 0:
-            digest = ""
-        else:
-            # Туннель до OpenRouter поднимается только на время запроса: канал
-            # нужен раз в сутки, а живущий круглосуточно ssh пришлось бы
-            # сторожить и переподнимать. Падение туннеля роняет попытку —
-            # DIRECT fallback'а нет намеренно, иначе запрос ушёл бы мимо DO и
-            # молча упёрся в фильтр, как это было до 18.08.
-            async def before_fallback() -> None:
-                # Перед запасной моделью — та же проверка, что перед refill:
-                # согласие по доверенному времени, набор чатов и окно приёмника.
-                await self._assert_active(
-                    revoked, source_id, chat_ids,
-                    self._generated_at(gate, gate_received_mono),
-                )
-                if self._generated_at(gate, gate_received_mono) >= parse_utc(
-                        gate["digest"]["accept_until"], "accept_until"):
-                    raise RuntimeError("digest fallback exceeded receiver window")
-
+        parts = []
+        analyzed_batches = []
+        if digest_chats or remaining_ranges:
+            layout = self._digest_layout(settings, gate["digest"]["digest_date"])
             tunnel = self.tunnel_factory(self.paths, settings["upload"])
             await tunnel.start()
             try:
-                # Вызов модели теперь может идти до 450 с: heartbeat
-                # обновляется перед ним, чтобы тик вместе с паузой 300 с не
-                # вышел за 900 с healthcheck и Umbrel не счёл живой collector
-                # мёртвым (04.10.2026).
-                atomic_write_bytes(self.paths.heartbeat, b"ok\n", 0o600)
-                digest_result = await self._bounded_external(
-                    self.digest_function(
-                        digest_chats, settings["openrouter_model"],
-                        credentials["openrouter_api_key"], revoked,
-                        before_fallback,
-                        self._digest_layout(settings, gate["digest"]["digest_date"]),
-                    ),
-                    OPENROUTER_TIMEOUT_S,
-                )
-                digest = str(digest_result)
-                llm_usage = getattr(digest_result, "llm_usage", None)
-                # В выгрузку — модель, которая реально собрала выпуск: после
-                # отказа основной это запасная (03.10.2026). Приёмник и скилл
-                # проверяют только форму токена, списка моделей у них нет.
-                model_used = getattr(digest_result, "model", None) or model_used
-                tunnel.ensure_alive()
+                batch = digest_chats
+                for _ in range(MAX_DAILY_DIGEST_BATCHES):
+                    if not batch:
+                        if not remaining_ranges:
+                            break
+                        batch = await fetch_next_batch()
+                        if not batch:
+                            if remaining_ranges:
+                                raise RuntimeError("Telegram digest did not advance")
+                            break
+                    render_digest_prompt(batch)
+                    batch_layout = layout
+                    if parts or remaining_ranges:
+                        titles = {chat.title for chat in batch}
+                        batch_layout = DigestLayout(
+                            layout.digest_date,
+                            tuple(chat for chat in layout.chats if chat.title in titles),
+                            layout.rich,
+                        )
+                    await assert_digest_window("model call")
+                    atomic_write_bytes(self.paths.heartbeat, b"ok\n", 0o600)
+                    parts.append(await self._bounded_external(
+                        self.digest_function(
+                            batch, settings["openrouter_model"],
+                            credentials["openrouter_api_key"], revoked,
+                            before_fallback, batch_layout,
+                        ),
+                        OPENROUTER_TIMEOUT_S,
+                    ))
+                    tunnel.ensure_alive()
+                    analyzed_batches.append((batch, getattr(parts[-1], "answer", None)))
+                    batch = []
             finally:
                 await tunnel.stop()
-            if getattr(digest_result, "fallback_after_refusal", False):
-                digest = prepend_digest_note(
-                    digest, FALLBACK_DIGEST_NOTE, MAX_DIGEST_CHARS)
-        if skipped:
+        total = sum(row["message_count"] for row in ranges)
+        if parts:
+            if len(parts) == 1:
+                digest = str(parts[0])
+            else:
+                digest = render_digest_batches(analyzed_batches, layout)
+            usages = [getattr(part, "llm_usage", None) for part in parts]
+            if all(usage is not None for usage in usages):
+                llm_usage = {
+                    key: (sum(usage[key] for usage in usages)
+                          if all(usage[key] is not None for usage in usages) else None)
+                    for key in usages[0]
+                }
+                if len(usages) > 1:
+                    # Sunny reports max(cost, upstream_cost) for one artifact.
+                    # Compute that maximum per bill before adding mixed bills.
+                    bills = [max(value for value in (usage["cost"], usage["upstream_cost"])
+                                 if value is not None)
+                             for usage in usages
+                             if usage["cost"] is not None or usage["upstream_cost"] is not None]
+                    llm_usage["cost"] = sum(bills) if len(bills) == len(usages) else None
+            models = {getattr(part, "model", None) or model_used for part in parts}
+            model_used = next(iter(models)) if len(models) == 1 else "multiple"
+            if any(getattr(part, "fallback_after_refusal", False) for part in parts):
+                note = FALLBACK_DIGEST_NOTE if len(parts) == 1 else (
+                    f"[часть выпуска собрана запасной моделью {FALLBACK_MODEL_LABEL}]")
+                digest = prepend_digest_note(digest, note, MAX_DIGEST_CHARS)
+            if remaining_ranges:
+                digest = prepend_digest_note(digest, (
+                    "[Не все сообщения проанализированы. Достигнут лимит запросов. "
+                    "Следующий выпуск начнёт с оставшихся сообщений, доступных в окне.]"
+                ), MAX_DIGEST_CHARS)
+        if skipped and total:
             digest = prepend_digest_note(
                 digest, digest_skip_note(skipped), MAX_DIGEST_CHARS)
+        elif skipped:
+            # An empty payload cannot carry a text warning. Preserve the old
+            # cursor until a later issue can announce the skipped interval.
+            for row in ranges:
+                if row["chat_id"] in skipped_chats:
+                    row["through_message_id"] = row["from_message_id_exclusive"]
         await self._assert_active(
             revoked, source_id, chat_ids,
             self._generated_at(gate, gate_received_mono),

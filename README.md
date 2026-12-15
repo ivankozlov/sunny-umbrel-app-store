@@ -509,6 +509,14 @@ Update and plaintext migration remain separate steps.
 The disabled `0.3.1` candidate wraps complete link labels in the rich digest
 More section. It uses the existing vault and collector wire `0.2.1`.
 
+The disabled `0.3.2` candidate paginates Telegram history through the daily
+cutoff and submits overflowing input in up to four 96 KiB batches per attempt.
+Each batch shares its input budget across eligible chats and uses the existing
+model policy. The guardian renders one issue from those responses and preserves
+source references within each batch. If the batch limit is reached, the issue
+reports the remaining history and advances only through the processed range.
+The morning window, vault and collector wire `0.2.1` stay the same.
+
 Never overwrite a version tag, use a mutable tag without its digest, or enable the
 app before both the repository and image are available through the explicitly approved
 distribution path.

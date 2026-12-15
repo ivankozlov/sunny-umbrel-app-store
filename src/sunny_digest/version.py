@@ -1,4 +1,4 @@
-APP_VERSION = "0.3.1"
+APP_VERSION = "0.3.2"
 COLLECTOR_VERSION = "0.2.1"
 PROMPT_VERSION = "personal-chats-digest-v3"
 STATUS_REQUEST_SCHEMA = "sunny.personal-chats.status-request.v2"
@@ -15,7 +15,6 @@ MAX_PROMPT_BYTES = 96 * 1024
 # Выпуск делится на несколько сообщений уже в Sunny, поэтому предел
 # здесь — не лимит одного сообщения Telegram, а потолок сути за сутки.
 MAX_DIGEST_CHARS = 24_000
-MAX_SCAN_MESSAGES = 1_000
 MAX_SELECTED_CHATS = 16
 MAX_MENTION_EVENTS = 10
 MAX_MENTION_SNIPPET_UTF16 = 300

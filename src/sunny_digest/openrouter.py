@@ -25,7 +25,7 @@ from .prompting import (
     render_digest_prompt,
 )
 from .storage import canonical_json_bytes
-from .version import MAX_DIGEST_CHARS
+from .version import MAX_DIGEST_CHARS, MAX_PROMPT_BYTES
 from .model_lease import require_lease
 
 
@@ -61,7 +61,10 @@ NOTHING_NOTABLE = "За сутки в чатах не было ничего су
 # экранирование. Потолок держится выше того, что физически способен
 # выдать max_tokens, чтобы предел ставила модель, а не наш буфер.
 MAX_RESPONSE_BYTES = 256 * 1024
-MAX_WORKER_REQUEST_BYTES = 128 * 1024
+# The prompt is JSON lines. Escaping its quotes, backslashes and newlines in
+# the worker request can double its UTF-8 byte count. The fixed fields, bounded
+# model and API key, and two lease deadlines fit in the remaining 8 KiB.
+MAX_WORKER_REQUEST_BYTES = 2 * MAX_PROMPT_BYTES + 8 * 1024
 # v3: воркер отдаёт СТРУКТУРУ ответа модели, а текст со ссылками
 # собирает родитель. Карта «номер → t.me-ссылка» живёт только там,
 # поэтому message_id и peer_id не попадают даже в подпроцесс.
@@ -167,14 +170,17 @@ class DigestText(str):
     llm_usage: Optional[Dict[str, Any]]
     model: Optional[str]
     fallback_after_refusal: bool
+    answer: Optional[Dict[str, Any]]
 
     def __new__(cls, value: str, llm_usage: Optional[Dict[str, Any]],
                 model: Optional[str] = None,
-                fallback_after_refusal: bool = False):
+                fallback_after_refusal: bool = False,
+                answer: Optional[Dict[str, Any]] = None):
         instance = super().__new__(cls, value)
         instance.llm_usage = llm_usage
         instance.model = model
         instance.fallback_after_refusal = fallback_after_refusal
+        instance.answer = answer
         return instance
 
 
@@ -786,6 +792,69 @@ def _render_and_validate(parsed: Any, chats: List[DigestChat],
     return digest
 
 
+def render_digest_batches(batches, layout: DigestLayout) -> str:
+    """Render once, keeping each model answer's reference and alias scope."""
+    merged = {"chats": [], "lead": [], "demoted_count": 0}
+    sources, materials, texts = {}, {}, {}
+    offset = 0
+    for batch_number, (chats, answer) in enumerate(batches, start=1):
+        if answer is None:
+            raise OpenRouterError("model batch has no structured answer", "structure_invalid")
+        names = digest_sender_names(chats)
+        batch_texts = digest_message_texts(chats)
+
+        def ref(value):
+            number = _ref_number(value)
+            return offset + number if number in batch_texts else None
+
+        def topic_id(value):
+            return f"{batch_number}:{value}" if isinstance(value, str) and value else None
+
+        for row in answer["chats"]:
+            aliases = names.get(_clean(row.get("chat", ""), 160), {})
+            combined = {"chat": row.get("chat"), "topics": [], "links": [], "more": []}
+            for key, text_fields in (("topics", ("title", "summary")),
+                                     ("links", ("title", "note")), ("more", ("text",))):
+                entries = row.get(key)
+                if not isinstance(entries, list):
+                    continue
+                for item in entries:
+                    if not isinstance(item, dict):
+                        combined[key].append(_restore_sender_names(item, aliases))
+                        continue
+                    item = dict(item)
+                    for field in text_fields:
+                        if field in item:
+                            item[field] = _restore_sender_names(item[field], aliases)
+                    if key == "topics":
+                        item["id"] = topic_id(item.get("id"))
+                        if isinstance(item.get("refs"), list):
+                            item["refs"] = [ref(value) for value in item["refs"]]
+                    else:
+                        item["ref"] = ref(item.get("ref"))
+                    if isinstance(item.get("materials"), list):
+                        item["materials"] = [
+                            {**pick, "n": ref(pick.get("n"))} if isinstance(pick, dict) else pick
+                            for pick in item["materials"]
+                        ]
+                    combined[key].append(item)
+            merged["chats"].append(combined)
+        lead = answer.get("lead")
+        if isinstance(lead, list):
+            merged["lead"].extend({**entry, "topic_id": topic_id(entry.get("topic_id"))}
+                                  for entry in lead if isinstance(entry, dict))
+        demoted = answer.get("demoted_count")
+        if type(demoted) is int and 0 <= demoted <= 999:
+            merged["demoted_count"] = min(999, merged["demoted_count"] + demoted)
+        sources.update({offset + key: value for key, value in digest_sources(chats).items()})
+        materials.update({offset + key: value
+                          for key, value in digest_material_urls(chats).items()})
+        texts.update({offset + key: value for key, value in batch_texts.items()})
+        offset += len(batch_texts)
+    return render_digest(merged, sources, material_urls=materials,
+                         message_texts=texts, layout=layout)
+
+
 def _blocking_digest(chats: List[DigestChat], model: str, api_key: str) -> str:
     """Синхронный путь целиком — им пользуются тесты контракта запроса."""
     return _render_and_validate(
@@ -878,7 +947,8 @@ async def create_digest(
     digest = await _attempt_digest(
         chats, prompt, FALLBACK_MODEL, api_key, revoked, layout)
     return DigestText(str(digest), getattr(digest, "llm_usage", None),
-                      model=FALLBACK_MODEL, fallback_after_refusal=True)
+                      model=FALLBACK_MODEL, fallback_after_refusal=True,
+                      answer=getattr(digest, "answer", None))
 
 
 async def _attempt_digest(chats: List[DigestChat], prompt: str, model: str,
@@ -996,10 +1066,10 @@ async def _attempt_digest_inner(chats: List[DigestChat], prompt: str,
         }) or exc.failure
         raise
     if "usage" not in response:
-        return digest
+        return DigestText(digest, None, answer=response["answer"])
     try:
         usage = validate_llm_usage(response["usage"])
     except ValueError as exc:
         raise OpenRouterError(
             "OpenRouter worker usage is invalid", "usage_invalid") from exc
-    return DigestText(digest, usage)
+    return DigestText(digest, usage, answer=response["answer"])

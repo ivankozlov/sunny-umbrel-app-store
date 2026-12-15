@@ -136,7 +136,8 @@ class RemoteDigest:
             await before_fallback()
         result = await self.attempt(chats, prompt, FALLBACK_MODEL, api_key, revoked, layout)
         return DigestText(str(result), getattr(result, "llm_usage", None),
-                          model=FALLBACK_MODEL, fallback_after_refusal=True)
+                          model=FALLBACK_MODEL, fallback_after_refusal=True,
+                          answer=result.answer)
 
     async def attempt(self, chats, prompt, model, api_key, revoked, layout):
         g = self.guardian
@@ -180,7 +181,7 @@ class RemoteDigest:
             raise
         except Exception:
             raise OpenRouterError("model structure is invalid", "structure_invalid") from None
-        return DigestText(text, usage, model=model)
+        return DigestText(text, usage, model=model, answer=response["answer"])
 
 
 class ModelTunnelBoundary:

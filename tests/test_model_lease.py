@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -12,9 +14,12 @@ from sunny_digest import openrouter_worker
 from sunny_digest.guardian_jobs import JobBroker, RemoteDigest
 from sunny_digest.model_collector import fetch_job, run_job
 from sunny_digest.model_lease import remaining_lease
+from sunny_digest.models import DigestChat, SelectedMessage
 from sunny_digest.openrouter import (
     WORKER_SCHEMA, OpenRouterError, _TunnelHTTPSConnection, blocking_fetch_response,
 )
+from sunny_digest.prompting import render_digest_prompt
+from sunny_digest.version import MAX_PROMPT_BYTES
 from tests.test_job_contracts import job, result
 
 
@@ -193,3 +198,50 @@ class TestBugModelLeaseSuspend20261007(unittest.IsolatedAsyncioTestCase):
             self.boot += 5
             self.assertEqual(remaining_lease(self.value), 25)
         self.assertEqual(self.value["expires_mono"], 1030)
+
+
+class TestModelWorkerRequest(unittest.IsolatedAsyncioTestCase):
+    async def test_escape_heavy_prompt_reaches_the_worker_on_stdin(self):
+        when = datetime(2026, 12, 15, tzinfo=timezone.utc)
+        chats = [
+            DigestChat(f"Synthetic {chat_index}", [
+                SelectedMessage(index, 1, when, "\\" * 1050, None)
+                for index in range(1, 11)
+            ])
+            for chat_index in range(4)
+        ]
+        prompt = render_digest_prompt(chats)
+        self.assertLessEqual(len(prompt.encode()), MAX_PROMPT_BYTES)
+        # Each backslash is escaped a second time in the worker's stdin JSON.
+        self.assertGreater(len(prompt.encode()) + prompt.count("\\"), 128 * 1024)
+        value = job()
+        value["prompt"] = prompt
+        expected_hash = hashlib.sha256(prompt.encode()).hexdigest()
+
+        # Keep the real collector serializer, process pipe and worker parser.
+        # Replace only the HTTPS call and native process guards in the test child.
+        worker = (
+            "import hashlib, sys\n"
+            "from sunny_digest import openrouter_worker\n"
+            "def fetch(prompt, model, api_key, *, lease):\n"
+            "    assert api_key == 'synthetic-model-key'\n"
+            "    assert set(lease) == {'expires_mono', 'expires_boot'}\n"
+            "    return {'answer': hashlib.sha256(prompt.encode()).hexdigest()}\n"
+            "openrouter_worker.blocking_fetch_response = fetch\n"
+            "sys.exit(openrouter_worker.main())\n"
+        )
+        spawn = asyncio.create_subprocess_exec
+
+        async def offline_worker(python, *args, **kwargs):
+            self.assertEqual(args, ("-m", "sunny_digest.openrouter_worker"))
+            return await spawn(python, "-B", "-c", worker, **kwargs)
+
+        with patch("sunny_digest.model_collector.secret_files", return_value=nullcontext({
+                "identity": "synthetic", "known_hosts": "synthetic"})), \
+                patch("sunny_digest.model_collector.OpenRouterTunnel", autospec=True), \
+                patch("sunny_digest.model_collector.asyncio.create_subprocess_exec",
+                      side_effect=offline_worker):
+            response = await fetch_job(value, None)
+
+        self.assertEqual(response["outcome"], "ok", response)
+        self.assertEqual(response["response"], {"answer": expected_hash})

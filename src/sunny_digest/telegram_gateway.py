@@ -20,7 +20,6 @@ from .prompting import prompt_size
 from .version import (
     APP_VERSION,
     MAX_PROMPT_BYTES,
-    MAX_SCAN_MESSAGES,
 )
 
 
@@ -820,9 +819,11 @@ class TelethonGateway:
             upper_id = int(upper_messages[0].id)
             if upper_id <= from_message_id_exclusive:
                 return FetchResult(through, selected)
+            # The frozen ID window and caller deadline bound the scan.
+            # Empty events do not consume the prompt budget or end pagination.
             async for message in client.iter_messages(
                     self._input_peer(peer), min_id=from_message_id_exclusive,
-                    max_id=upper_id + 1, reverse=True, limit=MAX_SCAN_MESSAGES):
+                    max_id=upper_id + 1, reverse=True, limit=None):
                 message_id = int(message.id)
                 if message_id <= from_message_id_exclusive:
                     continue

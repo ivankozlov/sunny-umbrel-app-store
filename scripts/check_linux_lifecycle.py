@@ -99,7 +99,7 @@ def verify_environment(step):
     uid = 1000 if step == "bootstrap" else 1002
     if (platform.system() != "Linux" or platform.machine() != "x86_64" or os.getuid() != uid
             or Path(sunny_digest.__file__).resolve().parent != Path("/app/src/sunny_digest")
-            or (APP_VERSION, COLLECTOR_VERSION) != ("0.3.1", "0.2.1")
+            or (APP_VERSION, COLLECTOR_VERSION) != ("0.3.2", "0.2.1")
             or resource.getrlimit(resource.RLIMIT_CORE) != (0, 0)):
         raise RuntimeError("lifecycle image/platform/role/core differs")
     manifest = json.loads(Path(__file__).with_name("probe-manifest.json").read_text())
