@@ -7,7 +7,7 @@ services:
       APP_PORT: 8080
 
   web:
-    image: ghcr.io/ivankozlov/sunny-personal-digest:v0.3.4@sha256:RELEASE_GATE_MULTIARCH_DIGEST
+    image: ghcr.io/ivankozlov/sunny-personal-digest:v0.3.4@sha256:93f10b8380a239799c26a9dc584f2e4b92303df350d97eabf7b4c34b99ec6078
     command: ["web"]
     user: "1002:1002"
     init: true
@@ -41,7 +41,7 @@ services:
       timeout: 5s
       retries: 3
   collector:
-    image: ghcr.io/ivankozlov/sunny-personal-digest:v0.3.4@sha256:RELEASE_GATE_MULTIARCH_DIGEST
+    image: ghcr.io/ivankozlov/sunny-personal-digest:v0.3.4@sha256:93f10b8380a239799c26a9dc584f2e4b92303df350d97eabf7b4c34b99ec6078
     command: ["collector"]
     user: "1001:1001"
     init: true
@@ -73,7 +73,7 @@ services:
       timeout: 5s
       retries: 3
   guardian:
-    image: ghcr.io/ivankozlov/sunny-personal-digest:v0.3.4@sha256:RELEASE_GATE_MULTIARCH_DIGEST
+    image: ghcr.io/ivankozlov/sunny-personal-digest:v0.3.4@sha256:93f10b8380a239799c26a9dc584f2e4b92303df350d97eabf7b4c34b99ec6078
     command: ["guardian"]
     user: "1000:1000"
     group_add:
