@@ -75,7 +75,7 @@ def native_guard(context):
     from sunny_digest.version import APP_VERSION, COLLECTOR_VERSION
     files = frozen_context(context)
     if (Path(sunny_digest.__file__).resolve().parent != Path("/app/src/sunny_digest")
-            or (APP_VERSION, COLLECTOR_VERSION) != ("0.3.2", "0.2.1")):
+            or (APP_VERSION, COLLECTOR_VERSION) != ("0.3.3", "0.2.1")):
         raise RuntimeError("production package/version differs")
     expected = {name[4:]: digest for name, digest in files.items() if name.startswith("src/")}
     actual = {str(p.relative_to("/app/src")): hashlib.sha256(p.read_bytes()).hexdigest()
@@ -119,7 +119,9 @@ def snapshot(fixture, guard, result):
 
 def verify_finish(fixture):
     operations = [data["operation"] for command, data in fixture.calls if command == "operation_begin"]
-    if (fixture.state != "locked" or fixture.phase != "configured" or operations != ["unlock", "configure", "select_chats", "passkey_add", "lock"]
+    expected = ["unlock", "configure", "select_chats"] + ["telegram_relogin"] * 3 + ["manual_digest", "passkey_add", "lock"]
+    if (fixture.state != "locked" or fixture.phase != "configured" or operations != expected
+            or fixture.relogin != "done" or fixture.manual_result != "empty"
             or {row["name"] for row in fixture.credentials.values()} != {"Main synthetic passkey", "Backup synthetic passkey"}
             or len(fixture.credentials) != 2 or fixture.unavailable_reads != 0):
         raise ValueError("native UI sequence incomplete")

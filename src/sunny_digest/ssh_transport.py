@@ -149,7 +149,8 @@ class SSHTransport:
         self.user = upload["user"]
 
     def _args(self, command: str, *, identity=None, known_hosts=None) -> list[str]:
-        if command not in ("status-v2", "monitor-upload-v2", "digest-upload-v2"):
+        if command not in ("status-v2", "monitor-upload-v2", "digest-upload-v2",
+                           "manual-status-v2", "manual-digest-upload-v2"):
             raise ValueError("unsupported receiver command")
         return [
             "ssh", "-F", "/dev/null", "-T",
@@ -241,6 +242,12 @@ class SSHTransport:
         return validate_gate(
             await self._exchange("status-v2", request, revoked), chat_ids)
 
+    async def manual_gate(self, source_id: str, chat_ids: list[int],
+                          revoked: asyncio.Event) -> Dict[str, Any]:
+        request = status_request(source_id, chat_ids)
+        return validate_gate(
+            await self._exchange("manual-status-v2", request, revoked), chat_ids)
+
     async def _upload(self, pending_bytes: bytes, revoked: asyncio.Event,
                       stream: str) -> Dict[str, Any]:
         try:
@@ -256,7 +263,7 @@ class SSHTransport:
         elif stream == "digest":
             validate_digest_upload(upload)
             canonical = canonical_digest_bytes(upload)
-            command = "digest-upload-v2"
+            command = "manual-digest-upload-v2" if upload.get("manual") else "digest-upload-v2"
         else:
             raise ValueError("unsupported upload stream")
         if canonical != pending_bytes:

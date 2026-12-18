@@ -131,6 +131,9 @@ def _layout(content: str, csrf: str, notice: str = "", *, allow_reset: bool = Tr
     .warn {{ border-left:3px solid var(--accent2);padding-left:13px;color:#ffd7c8 }}
     .reset {{ margin-top:22px;border-top:1px solid var(--line);padding-top:15px;color:var(--muted) }}
     .reset summary {{ cursor:pointer }}
+    .relogin {{ padding-bottom:20px;margin-bottom:20px;border-bottom:1px solid var(--line) }}
+    .relogin summary {{ cursor:pointer;font-weight:700 }}
+    .relogin a {{ color:var(--accent) }}
     .check {{ display:flex;grid-template-columns:none;align-items:flex-start;gap:9px;font-weight:500 }}
     .check input {{ width:auto;margin-top:5px }}
     footer {{ color:#6f809e;text-align:center;margin:18px 0;font-size:12px }}
@@ -142,7 +145,7 @@ def _layout(content: str, csrf: str, notice: str = "", *, allow_reset: bool = Tr
     <h1>Sunny Personal Chats</h1><div class="muted">1–16 выбранных чатов · локальная Telegram-сессия</div>
   </div></div>
   {notice_html}<section class="card">{content}{reset_html}</section>
-  <footer>Сырые сообщения дайджеста не сохраняются. Упоминания в Sunny не отправляются. Telegram — только в суточном окне 08:00–09:45 МСК. Setup credentials и VPN subscription URL проходят через web только транзитом.</footer>
+  <footer>Тексты исходных сообщений не сохраняются. Упоминания в Sunny не отправляются. Автоматический сбор и пометка прочитанным проходят с 08:00 до 09:45 МСК. Данные для входа и адрес подписки VPN веб-интерфейс не хранит.</footer>
 </main></body></html>"""
     return document.encode("utf-8")
 
@@ -517,7 +520,7 @@ Sunny Umbrel в Telegram → Settings → Devices, затем настройте
         if status.get("activation_required"):
             activation = f"""
 <div class="notice"><strong>Нужно отдельное включение.</strong><br>
-Первый запуск durably запишет baseline в Sunny, затем пометит старые непрочитанные сообщения выбранных групп прочитанными; значки «@» упоминаний останутся, сами упоминания в Sunny не отправляются. Дальше collector раз в 5 минут проверяет связь с приёмником, не обращаясь к Telegram, а к Telegram идёт только в суточном окне 08:00–09:45 МСК: общий дайджест, затем одна пометка прочитанным.</div>
+При первом запуске Sunny сохранит начальные позиции и отметит старые сообщения выбранных групп прочитанными. В Telegram значки «@» упоминаний останутся, сами упоминания в Sunny не отправляются. Приложение раз в 5 минут проверяет связь с приёмником. Автоматический сбор и пометка прочитанным проходят с 08:00 до 09:45 МСК. Ручной выпуск можно запустить в любое время.</div>
 <form method="post">{_hidden_csrf(csrf)}<input type="hidden" name="action" value="activate_monitoring">
   <label class="check"><input type="checkbox" name="confirm_activation" value="yes" required>Включить суточный режим и пометить текущие старые сообщения прочитанными после durable baseline ACK.</label>
   <button type="submit">Включить мониторинг</button>
@@ -528,7 +531,7 @@ Sunny Umbrel в Telegram → Settings → Devices, затем настройте
   <dt>Группы</dt><dd>{chats}</dd>
   <dt>Source ID</dt><dd>{_escape(status.get("source_id"))}</dd>
   <dt>Мониторинг</dt><dd>{_escape(status.get("monitoring_phase") or "не включён")}</dd>
-  <dt>Режим</dt><dd>Telegram — только в окне 08:00–09:45 МСК: дайджест, затем пометка прочитанным; связь с приёмником — раз в 5 минут</dd>
+  <dt>Режим</dt><dd>Автоматический выпуск и пометка прочитанным в 08:00–09:45 МСК. Ручной выпуск по кнопке. Проверка связи с приёмником раз в 5 минут.</dd>
   <dt>Модель</dt><dd>{_escape(status.get("model") or "зафиксирована")}</dd>
   <dt>Receiver</dt><dd>{_escape(status.get("upload_target") or "зафиксирован")}</dd>
   <dt>Согласие</dt><dd>{consent} · до {_escape(status.get("consent_expires_at") or "—")}</dd>
@@ -571,9 +574,7 @@ Sunny Umbrel в Telegram → Settings → Devices, затем настройте
     <button class="secondary" type="submit">Продлить согласие</button>
   </form>
 </details>
-<div class="row">
-  <form method="post">{_hidden_csrf(csrf)}<input type="hidden" name="action" value="run_now"><button type="submit">Проверить окно и запустить</button></form>
-</div>"""
+"""
     return f"""
 <h2>Collector недоступен или остановлен</h2>
 <p class="muted">Интерфейс намеренно не показывает детали внутренних ошибок. Можно повторить запрос или выполнить полный сброс после проверки контейнера.</p>"""

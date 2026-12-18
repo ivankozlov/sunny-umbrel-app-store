@@ -7,9 +7,9 @@ from .storage import Paths
 
 
 def main() -> int:
-    if (len(sys.argv) < 2 or sys.argv[1] not in ("guardian", "collector", "web", "bootstrap", "configure-origin", "migration-check", "repair-manifest")
+    if (len(sys.argv) < 2 or sys.argv[1] not in ("guardian", "collector", "web", "bootstrap", "configure-origin", "migration-check", "repair-manifest", "bind-owner")
             or (sys.argv[1] in {"guardian", "collector", "web"} and len(sys.argv) != 2)):
-        print("usage: python -m sunny_digest.main {guardian|collector|web|bootstrap|configure-origin|migration-check|repair-manifest}", file=sys.stderr)
+        print("usage: python -m sunny_digest.main {guardian|collector|web|bootstrap|configure-origin|migration-check|repair-manifest|bind-owner}", file=sys.stderr)
         return 2
     from .memory_guard import protect_process
     protect_process()
@@ -19,7 +19,7 @@ def main() -> int:
     elif sys.argv[1] == "collector":
         from .collector import serve
         serve()
-    elif sys.argv[1] in ("bootstrap", "configure-origin", "migration-check", "repair-manifest"):
+    elif sys.argv[1] in ("bootstrap", "configure-origin", "migration-check", "repair-manifest", "bind-owner"):
         from .console import main as console_main
         return console_main(sys.argv[1:])
     else:

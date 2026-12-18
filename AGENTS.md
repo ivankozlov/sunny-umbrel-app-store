@@ -33,9 +33,13 @@ content, receiver keys, or rendered runtime configuration.
 - Runtime reads one immutable set of 1–16 exact group/supergroup `InputPeer`
   values. Setup accepts one message link per group, durably enters a one-shot
   `resolving_links` phase before paged dialog enumeration, and permanently disables lookup
-  after either an interrupted attempt or chat selection. Telegram may include
+  for that setup after either an interrupted attempt or chat selection. Telegram may include
   the latest messages for up to 500 dialogs across those responses; the app may use
   only peer/title metadata and must not persist links or returned message text.
+- In 0.3.3, explicit passkey-authorized recovery has its own single lookup
+  for the unchanged locked group set, after checking the provisioned owner.
+  Access hashes are session-specific. Only those hashes, the replacement
+  session and the verified VPN address change in one vault commit. See SECURITY.md.
 - VPN setup and locked-state repair accept one HTTPS bearer subscription. Its
   raw/base64 share-list or Clash YAML response is parsed in a killable worker;
   YAML constructors, aliases, anchors, tags, directives, merge keys, duplicate
@@ -163,7 +167,7 @@ content, receiver keys, or rendered runtime configuration.
   picks up what the gate now announces. A compromised Umbrel therefore cannot
   widen its own access. Accepting the chat needs one message link, because
   `access_hash` is known only to the Telegram client and dialog enumeration
-  stays closed after lock; that is the single permitted exception, bound to a
+  stays closed to new peers after lock. Extension is bound to a
   durable one-shot `resolving_extension` phase entered before the network call
   and refused unless the gate already named that exact chat_id. Since `0.2.13`
   idle ticks no longer raise the VPN (after a restart outside the window there may be
@@ -250,7 +254,7 @@ content, receiver keys, or rendered runtime configuration.
   `SUNNY_COLLECT_INTERVAL_S` was removed with `0.2.13`). The minute tick that walked
   Telegram around the clock kept the owner's account "online" (confirmed
   2026-09-13), and which request causes that is unknown — so, apart from explicit UI
-  actions (setup, a new chat link, VPN replacement with its authorization probe, logout
+  actions (setup, confirmed same-owner session recovery, an on-demand issue, a new chat link, VPN replacement with its authorization probe, logout
   on reset), background work must not touch Telegram outside two cases. The automatic
   VPN re-resolve probe is derived from them: it needs three ticks in which Telegram did
   not answer and is rate-limited to once per 30 minutes. Every run obtains an authenticated remote

@@ -50,7 +50,7 @@ OPERATIONS = frozenset({
     "unlock", "lock", "configure", "select_chats", "view_status", "migration_resume", "activate_monitoring", "renew_consent",
     "extend_chats", "replace_vpn", "revoke_and_reset",
     "acknowledge_manual_revocation", "passkey_add", "passkey_remove",
-    "change_passphrase",
+    "change_passphrase", "telegram_relogin", "manual_digest",
 })
 
 

@@ -17,8 +17,9 @@ from .ipc import dispatch as dispatch_engine
 from .memory_guard import protect_process
 from .migrate_vault import VaultMigration, MANIFEST_SCHEMA, legacy_inventory, write_manifest
 from .mihomo import MihomoRuntime
+from .relogin import TelegramRelogin
 from .settings import (
-    validate_configure, validate_consent_expiry, load_settings, load_credentials,
+    validate_configure, validate_consent_expiry, load_settings, load_credentials, consent_active,
 )
 from .storage import Paths, atomic_write_bytes, read_json
 from .vault import Vault
@@ -29,7 +30,8 @@ from .vpn_subscription import validate_subscription_url
 PROTECTED = {
     "configure", "select_chats", "activate_monitoring", "renew_consent", "extend_chats",
     "replace_vpn", "revoke_and_reset", "acknowledge_manual_revocation", "lock",
-    "passkey_add", "passkey_remove", "change_passphrase", "view_status", "migration_resume",
+    "passkey_add", "passkey_remove", "change_passphrase", "view_status", "migration_resume", "telegram_relogin",
+    "manual_digest",
 }
 SETUP_STEPS = {"send_code", "submit_code", "submit_password", "resolve_chat_links"}
 PRESENTATION = {"set_digest_rich", "set_chat_display"}
@@ -64,6 +66,7 @@ class Guardian:
         self.engine = None
         self.jobs = JobBroker(clock=monotonic)
         self._admin_lock = asyncio.Lock()
+        self.relogin = TelegramRelogin()
         self._views = {}
         self._registration = {}
         self._unlock_pending = None
@@ -74,6 +77,8 @@ class Guardian:
         self._wakeup = asyncio.Event()
         self.exit_requested = asyncio.Event()
         self._service_requested = False
+        self._manual_request = None
+        self._manual_result = None
         self._tick_task = None
         self._next_tick = monotonic() + 5
         self.authorizer = authorizer
@@ -119,6 +124,7 @@ class Guardian:
         return token
 
     async def status(self, token=None):
+        self.relogin.expire(self._boottime())
         result = {
             "security_state": self.security_state(), "trusted_origin_configured": self.authorizer is not None,
             "app_version": __import__("sunny_digest.version", fromlist=["APP_VERSION"]).APP_VERSION,
@@ -130,6 +136,9 @@ class Guardian:
             result["trusted_origin"] = self.authorizer.trusted_origin
         if self.engine is not None and self._view_valid(token):
             result.update(await self.engine.public_status(), view_authorized=True)
+            result.update(self.relogin.status(self, result))
+            if self._manual_result is not None:
+                result["manual_result"] = self._manual_result
             result["passkeys"] = [{"credential_id": key, "name": row["name"]}
                                   for key, row in self.vault.snapshot["passkeys"].items()]
         atomic_write_bytes(self.paths.runtime_dir / "guardian-heartbeat", b"ok\n")
@@ -156,6 +165,14 @@ class Guardian:
         if operation in empty:
             if payload:
                 raise ValueError("operation expects an empty payload")
+        elif operation == "manual_digest":
+            if payload not in ({}, {"mark_read": "yes"}):
+                raise ValueError("invalid manual issue options")
+            self._require_manual_ready()
+        elif operation == "telegram_relogin":
+            if self._admin_lock.locked():
+                raise ValueError("administrative change in progress")
+            self.relogin.validate(self, payload)
         elif operation == "configure":
             validate_configure(payload, self.engine.clock())
             from .openrouter import OPUS_55_MODEL
@@ -381,20 +398,43 @@ class Guardian:
                      parse_utc(load_settings(self.engine.paths)["consent"]["expires_at"], "consent"))
         return max(0.0, (expiry - now).total_seconds())
 
+    def _require_manual_ready(self):
+        self._require_unlocked()
+        settings = load_settings(self.engine.paths)
+        if (settings["phase"] != "chat_locked" or not settings["chat_locked"]
+                or not consent_active(settings, self.engine.clock())
+                or not self.engine.paths.watch_state.exists()
+                or self.relogin.pending is not None or self._manual_request is not None
+                or self._service_requested or self._tick_task is not None
+                or self.engine.run_lock.locked()):
+            raise ValueError("manual issue is not available")
+        self.engine._require_no_revocation_warning()
+
     async def _execute(self, operation, payload):
         if operation == "view_status" or operation == "passkey_add":
+            return
+        if operation == "manual_digest":
+            self._require_manual_ready()
+            # One signed click authorizes exactly one run. Never persist the
+            # request, cancel a scheduled issue or wait across suspend.
+            self._auth().cancel_pending()
+            self._manual_request = (payload.get("mark_read") == "yes", self._boottime() + 120)
+            self._manual_result = "running"
+            self._wakeup.set()
             return
         if operation == "revoke_and_reset":
             # Persist the reset intent before cancellation/cleanup can yield or
             # fail. Restart must not reuse a possibly live Telegram session.
             self.engine._write_revocation_warning()
-        await self._end_epoch()
+        await self._end_epoch(keep_relogin=operation == "telegram_relogin")
         if operation == "lock":
             self.vault.close()
             self.engine = None
             self.exit_requested.set()
             return
-        if operation == "change_passphrase":
+        if operation == "telegram_relogin":
+            await self.relogin.execute(self, payload)
+        elif operation == "change_passphrase":
             self.vault.change_passphrase(payload["value"])
         elif operation == "passkey_remove":
             snapshot = self.vault.snapshot
@@ -408,8 +448,17 @@ class Guardian:
                 self._wakeup.set()
         write_manifest(self.paths, self.vault)
 
-    async def _end_epoch(self):
+    async def _end_epoch(self, *, keep_relogin=False):
         """Stop trusted operations before changing the encrypted policy."""
+        manual_running = self._manual_result == "running"
+        self._manual_request = None
+        self._manual_result = None
+        if not keep_relogin:
+            self.relogin.clear()
+        if (keep_relogin or manual_running) and self._tick_task is not None and not self._tick_task.done():
+            # A newly scheduled tick might not yet be registered in Collector.
+            self._tick_task.cancel()
+            await asyncio.gather(self._tick_task, return_exceptions=True)
         await self.jobs.cancel()
         await self.engine.close()
         if self.jobs.cleanup_unconfirmed:
@@ -477,6 +526,8 @@ class Guardian:
         while not self.exit_requested.is_set():
             await self.status()
             wait = max(0.0, self._next_tick - self.clock()) if self.engine is not None else 300
+            if self._manual_request is not None:
+                wait = 0
             if self._admin_lock.locked():
                 wait = max(0.1, wait)
             self._wakeup.clear()
@@ -486,14 +537,29 @@ class Guardian:
                 pass
             if self.engine is None or self._admin_lock.locked():
                 continue
-            if self.clock() < self._next_tick and not self._service_requested:
+            request, self._manual_request = self._manual_request, None
+            if request is not None and self._boottime() >= request[1]:
+                self._manual_result = "expired"
+                continue
+            if request is None and self.clock() < self._next_tick and not self._service_requested:
                 continue
             self._service_requested = False
             # The state machine cancels its active run on admin mutations.
             # Give it a child task so that cancellation never kills scheduler.
-            self._tick_task = asyncio.create_task(self.engine.run_once())
+            run = (self.engine.run_once() if request is None
+                   else self.engine.run_manual_digest(mark_read=request[0]))
+            self._tick_task = asyncio.create_task(run)
             try:
-                await self._tick_task
+                result = await self._tick_task
+                if request is not None and self._manual_result == "running":
+                    outcome = result["last_result"]
+                    if outcome == "manual_empty":
+                        self._manual_result = "empty"
+                    elif outcome in {"uploaded_digest", "uploaded_pending_digest", "confirmed_manual_digest"}:
+                        self._manual_result = ("accepted" if not request[0] else
+                                               "read" if result["read_ack_result"] == "read_acked" else "partial")
+                    else:
+                        self._manual_result = "failed"
             except asyncio.CancelledError:
                 # Closing an epoch cancels the child. Only cancellation of this
                 # scheduler itself is a terminal service shutdown.
@@ -507,9 +573,11 @@ class Guardian:
             if self.jobs.cleanup_unconfirmed:
                 self.exit_requested.set()
                 return
-            self._next_tick = self.clock() + 300
+            if request is None:
+                self._next_tick = self.clock() + 300
 
     async def close(self):
+        self.relogin.clear()
         await self.jobs.cancel()
         if self.engine is not None:
             await self.engine.close()

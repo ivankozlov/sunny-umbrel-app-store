@@ -192,6 +192,10 @@ class Paths:
         return self.private_dir / "telegram.session.txt"
 
     @property
+    def telegram_relogin_pending(self) -> Path:
+        return self.private_dir / "telegram-relogin-pending"
+
+    @property
     def setup_state(self) -> Path:
         return self.private_dir / "setup-state.json"
 
@@ -260,6 +264,8 @@ class Paths:
             self.watch_state,
             self.credentials,
             self.telegram_session,
+            self.telegram_relogin_pending,
+            self.private_dir / "telegram-owner.json",
             self.setup_state,
             self.dialog_candidates,
             self.chat_locked,

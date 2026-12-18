@@ -347,10 +347,24 @@ class TelethonGateway:
         self.proxy = dict(expected_proxy)
 
     def _modules(self):
-        from telethon import TelegramClient, utils
+        from telethon import TelegramClient as BaseClient, utils
         from telethon.errors import SessionPasswordNeededError
         from telethon.sessions import StringSession
         from telethon.tl.types import InputPeerChannel, InputPeerChat, InputPeerUser
+
+        class TelegramClient(BaseClient):
+            # Telethon 1.44 calls _on_login even from connect() on an
+            # existing StringSession. receive_updates=False alone still
+            # fetches updates.getDifference, including before owner checks.
+            async def _on_login(self, user):
+                self._mb_entity_cache.set_self_user(user.id, user.bot, user.access_hash)
+                self._authorized = True
+                return user
+
+            async def _update_loop(self):
+                # All reads are explicit RPCs. Never catch up or poll.
+                return
+
         return (TelegramClient, utils, SessionPasswordNeededError, StringSession,
                 InputPeerChannel, InputPeerChat, InputPeerUser)
 
@@ -394,12 +408,12 @@ class TelethonGateway:
 
     async def send_code(self, session_text: str, phone: str) -> Tuple[str, str]:
         client = self._client(session_text)
-        await client.connect()
         try:
+            await client.connect()
             sent = await client.send_code_request(phone)
             return client.session.save(), sent.phone_code_hash
         finally:
-            await client.disconnect()
+            await _disconnect_client(client)
 
     async def submit_code(self, session_text: str, phone: str, code: str,
                           phone_code_hash: str) -> Tuple[str, bool]:
@@ -506,6 +520,78 @@ class TelethonGateway:
             return selected
         finally:
             await client.disconnect()
+
+    async def authorize_relogin(self, session_text, phone, code_hash, check_lease, *, code=None, password=None):
+        # Telethon 1.44 sign_in() also requests updates.getDifference after
+        # login. Recovery only needs authentication, even on a wrong account.
+        from telethon import functions, types, password as telegram_password
+        from telethon.errors import SessionPasswordNeededError
+        client = self._client(session_text)
+        try:
+            await client.connect()
+            check_lease()
+            if code is not None:
+                try:
+                    result = await client(functions.auth.SignInRequest(phone.lstrip("+"), code_hash, code))
+                except SessionPasswordNeededError:
+                    return client.session.save(), True
+            else:
+                challenge = await client(functions.account.GetPasswordRequest())
+                proof = telegram_password.compute_check(challenge, password)
+                check_lease()
+                result = await client(functions.auth.CheckPasswordRequest(proof))
+            if not isinstance(result, types.auth.Authorization):
+                raise ValueError("Telegram authorization incomplete")
+            return client.session.save(), False
+        finally:
+            await _disconnect_client(client)
+
+    async def recover_peers(self, session_text, chat_ids, owner_matches, check_lease):
+        """One explicitly authorized lookup for an unchanged, locked group set."""
+        _, utils, _, _, InputPeerChannel, InputPeerChat, _ = self._modules()
+        wanted = set(chat_ids)
+        if not 1 <= len(wanted) <= 16 or len(wanted) != len(chat_ids):
+            raise ValueError("invalid recovery scope")
+        client = self._client(session_text)
+        found = {}
+        try:
+            await client.connect()
+            check_lease()
+            me = await client.get_me()
+            if me is None or me.bot or not owner_matches(me.id):
+                raise PermissionError("Telegram owner mismatch")
+            check_lease()
+            async for dialog in client.iter_dialogs(limit=500):
+                check_lease()
+                if dialog.id not in wanted or not dialog.is_group:
+                    continue
+                entity = dialog.entity
+                if any(getattr(entity, flag, False) for flag in ("left", "broadcast", "min", "deactivated")):
+                    continue
+                raw = utils.get_input_peer(entity)
+                if isinstance(raw, InputPeerChannel):
+                    peer = PeerSpec("channel", raw.channel_id, raw.access_hash)
+                elif isinstance(raw, InputPeerChat):
+                    peer = PeerSpec("chat", raw.chat_id, None)
+                else:
+                    continue
+                if dialog.id != peer.telegram_chat_id() or dialog.id in found:
+                    raise ValueError("inconsistent Telegram group identity")
+                found[dialog.id] = peer
+                if len(found) == len(wanted):
+                    break
+            return found
+        finally:
+            await _disconnect_client(client)
+
+    async def logout_candidate(self, session_text: str) -> bool:
+        # A failed is_user_authorized() is not confirmation of logout.
+        client = self._client(session_text)
+        try:
+            await client.connect()
+            return bool(await client.log_out())
+        finally:
+            await _disconnect_client(client)
 
     def _input_peer(self, peer: PeerSpec):
         _, _, _, _, InputPeerChannel, InputPeerChat, _ = self._modules()

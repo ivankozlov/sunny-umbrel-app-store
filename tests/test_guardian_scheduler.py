@@ -16,6 +16,7 @@ class TestGuardianScheduler(unittest.IsolatedAsyncioTestCase):
         guardian._wakeup = asyncio.Event()
         guardian.exit_requested = asyncio.Event()
         guardian._service_requested = False
+        guardian._manual_request = None
         guardian._next_tick = clock()
         guardian._tick_task = None
         guardian.jobs = type("Jobs", (), {"cleanup_unconfirmed": False})()

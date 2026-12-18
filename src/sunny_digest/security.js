@@ -18,6 +18,13 @@
   const api = async (command, data) => { const response = await fetch("/api", {method:"POST", headers:{"Content-Type":"application/json","X-Sunny-CSRF":root.dataset.csrf}, body:JSON.stringify({command,data}), credentials:"same-origin"}); if (!response.ok) throw new Error("request denied"); return response.json(); };
   const signed = async (operation, payload, passphrase) => { const begin = await api("operation_begin", {operation,payload}); const credential = await navigator.credentials.get({publicKey:options(begin.public_key)}); return api("operation_finish", Object.assign({challenge_id:begin.challenge_id,credential:credentialJSON(credential)}, passphrase ? {passphrase} : {})); };
   const confirmed = (values, field) => !field || values[field] === "yes";
+  if (document.getElementById("manual-running")) {
+    // Refresh only the local page. Never replay a signed action or lose edits.
+    const refresh = setTimeout(() => location.reload(), 8000);
+    for (const event of ["input", "submit", "pointerdown", "keydown"]) {
+      document.addEventListener(event, () => clearTimeout(refresh), {once:true});
+    }
+  }
   const legacy = (formData, values) => {
     const action = values.action;
     if (action === "configure") { if (!confirmed(values,"confirm_data_scope")) throw new Error("confirmation"); return ["operation", "configure", {telegram_api_id:values.telegram_api_id,telegram_api_hash:values.telegram_api_hash,vpn_subscription_url:values.vpn_subscription_url,openrouter_api_key:values.openrouter_api_key,openrouter_model:"anthropic/claude-opus-5.5",upload_host:values.upload_host,upload_port:values.upload_port,upload_user:"root",known_host:values.known_host,consent_expires_at:values.consent_expires_at}]; }

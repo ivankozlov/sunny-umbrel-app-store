@@ -124,7 +124,46 @@ to each chat's latest message, checkpointed locally before read-ACK, sent with
 `clear_mentions=False`, and limited to three answered attempts and nine ticks per day. The automatic VPN
 re-resolve follows from those: its authorization probe runs only after three ticks in
 which Telegram did not answer, at most once per 30 minutes. Explicit UI actions (setup,
-a new chat link, VPN replacement, logout on reset) contact Telegram on their own.
+a new chat link, VPN replacement, confirmed session recovery, logout on reset) contact Telegram on their own.
+
+### On-demand issues
+
+Only a fresh passkey assertion authorizes a manual run and its optional read
+acknowledgements. The guardian verifies the assertion. The receiver trusts the
+existing installation key and accepts `manual: true` only through the separate
+manual upload command. The content hash covers that field. A manual gate expires at the
+earlier of one hour or midnight in Moscow. A restart discards queued intent.
+No automatic tick requests a manual gate. The manual path does not fetch peer
+tops for read acknowledgements or mark messages beyond the accepted ranges.
+
+### Locked Telegram session recovery
+
+The original StringSession does not identify its owner after revocation. A trusted
+operator must bind the pre-existing source UUID to the Sunny owner's Telegram ID
+via the guardian console. The binding is a pseudonymous SHA-256 verifier in
+`data/private/telegram-owner.json` (0600), excluded from backups. Treat it as
+private. Low-entropy numeric IDs are guessable. A trusted host is required.
+The browser cannot provision it. Check the original device is gone before login.
+
+Each recovery step requires a fresh passkey assertion. Only after a negative
+authorization probe, a fresh authenticated gate and both receiver chain checks
+may a new login start. Candidate credentials have a ten-minute in-memory lease.
+Before a potentially authorizing request, guardian commits an encrypted warning.
+An interrupted login never resumes automatically. If remote logout is uncertain,
+check Telegram Devices before retrying. Reset preserves the revocation warning
+even if the original session logs out successfully.
+
+On explicit consent, after verifying the new session and matching its owner,
+guardian makes one paged lookup of up to 500 dialogs. Telegram can return the
+latest messages as well. Only exact locked peers are used. No message bodies,
+titles, or new groups are imported. The candidate session, verified VPN address
+and refreshed access hashes replace the old records in a single vault snapshot.
+An uncertain vault commit stops guardian without revoking a possibly committed key.
+
+Telethon 1.44 calls its login hook during a normal connection. All Sunny clients
+disable the library's update loop and automatic difference fetch in that hook,
+including the isolated authorization probe and logout. The transport regression
+test exercises the real connection path with a synthetic MTProto sender.
 
 ## Incident response
 

@@ -36,6 +36,8 @@ class PolicyFixture:
         self.credentials = {}
         self.state = "uninitialized"
         self.phase = "fresh"
+        self.relogin = None
+        self.manual_result = None
         self.calls = []
         self.unavailable_reads = 0
         self.identity = {"vault_id": "synthetic-vault", "security_epoch": 0, "policy_revision": 0}
@@ -52,6 +54,9 @@ class PolicyFixture:
             result.update(selection_id="synthetic-selection", dialogs=[
                 {"chat_id": -1000000000123, "title": "Первый тестовый чат"},
                 {"chat_id": -1000000000124, "title": "Второй тестовый чат"}])
+        if view and self.relogin:
+            result.update(phase="chat_locked", chat_locked=True, monitoring_active=True,
+                          relogin_stage=self.relogin, manual_result=self.manual_result, chats=[])
         return result
 
     def request(self, command, data=None):
@@ -93,6 +98,13 @@ class PolicyFixture:
                 self.phase = "configured"
             elif grant.operation == "select_chats":
                 self.phase = "configured"
+                self.relogin = "start"
+            elif grant.operation == "telegram_relogin":
+                assert grant.payload["step"] == self.relogin
+                self.relogin = {"start": "code", "code": "password", "password": "done"}[self.relogin]
+            elif grant.operation == "manual_digest":
+                assert grant.payload == {"mark_read": "yes"}
+                self.manual_result = "empty"
             return {**self.status({"view_token": VIEW}), "view_token": VIEW}
         raise ValueError("unsupported fixture command")
 
@@ -202,6 +214,32 @@ async def gate(browser_path, output):
             payload = next(data["payload"] for command, data in fixture.calls
                            if command == "operation_begin" and data["operation"] == "select_chats")
             assert payload["chat_ids"] == ["-1000000000123", "-1000000000124"]
+            await page.set_viewport_size({"width": 390, "height": 844})
+            await page.reload()
+            await page.get_by_text("Повторный вход в Telegram", exact=True).click()
+            for step, field, value in (("start", "phone", "+15551234567"),
+                                       ("code", "code", "12345"),
+                                       ("password", "password", "synthetic-2fa")):
+                form = page.locator(f'form[data-operation="telegram_relogin"]:has([name="step"][value="{step}"])')
+                await form.locator(f'[name="{field}"]').fill(value)
+                if step == "start":
+                    assert not await form.evaluate("el => el.checkValidity()")
+                    for name in ("removed", "dialogs"):
+                        await form.locator(f'[name="{name}"]').check()
+                assert await form.evaluate("el => el.checkValidity() && el.scrollWidth <= el.clientWidth")
+                async with page.expect_navigation(): await form.locator("button").click()
+                assert value not in await page.content()
+            assert await page.get_by_text("Вход в Telegram подтверждён.", exact=False).is_visible()
+            assert sum(cmd == "operation_begin" and data["operation"] == "telegram_relogin"
+                       for cmd, data in fixture.calls) == 3
+            form = page.locator('form[data-operation="manual_digest"]')
+            assert not await form.locator('[name="mark_read"]').is_checked()
+            assert await form.evaluate("el => el.scrollWidth <= el.clientWidth")
+            await form.locator('[name="mark_read"]').check()
+            async with page.expect_navigation():
+                await form.get_by_role("button", name="Сделать выпуск прямо сейчас").click()
+            assert await page.get_by_text("Новых сообщений для выпуска нет.", exact=False).is_visible()
+            await page.set_viewport_size({"width": 1280, "height": 720})
             form = page.locator('form[data-operation="passkey_add"]')
             await form.locator("xpath=..").evaluate("element => element.open = true")
             await form.locator('[name="name"]').fill("Backup synthetic passkey")
@@ -230,7 +268,7 @@ async def gate(browser_path, output):
             await browser.close()
     finally:
         server.shutdown(); server.server_close(); thread.join(timeout=2)
-    print("Security UI: bootstrap, unlock, configure, selection, backup passkey and lock/restart recovery passed; one expected restart HTTP 503; wrong origin disabled; no external requests or JavaScript errors.")
+    print("Security UI: bootstrap, unlock, configure, selection, Telegram re-login, manual digest, backup passkey and lock/restart recovery passed; one expected restart HTTP 503; wrong origin disabled; no external requests or JavaScript errors.")
 
 
 if __name__ == "__main__":

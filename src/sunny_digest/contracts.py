@@ -25,6 +25,9 @@ from .version import (
 
 
 CURSOR_KEYS = ("chat_id", "through_message_id")
+# The receiver pins the Personal Chats day to Moscow. The minimal guardian
+# image has no zone database. Reject any other plan for on-demand issues.
+MOSCOW = timezone(timedelta(hours=3))
 RANGE_KEYS = (
     "chat_id", "from_message_id_exclusive", "through_message_id",
 )
@@ -515,6 +518,8 @@ def build_digest_upload(
         if message_count == 0 or llm_usage is None:
             raise ValueError("llm_usage requires a non-empty digest input")
         payload["llm_usage"] = validate_llm_usage(llm_usage)
+    if digest_gate["reason"] == "manual":
+        payload["manual"] = True
     payload["content_sha256"] = content_hash(payload)
     validate_digest_upload(payload)
     expected = digest_gate["cursors"]
@@ -529,6 +534,8 @@ def build_digest_upload(
 def validate_digest_upload(value: Dict[str, Any]) -> Dict[str, Any]:
     fields = set(value)
     expected = set(DIGEST_UPLOAD_KEYS)
+    if value.get("manual") is True:
+        expected.add("manual")
     if fields not in (expected, expected | {"llm_usage"}):
         raise ValueError("digest upload has unexpected fields")
     if value["schema"] != DIGEST_UPLOAD_SCHEMA:
@@ -560,6 +567,9 @@ def validate_digest_upload(value: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("digest aggregate message_count mismatch")
     if type(value["empty"]) is not bool or value["empty"] != (total == 0):
         raise ValueError("digest empty flag disagrees with count")
+    if value.get("manual") and (total == 0 or value["timezone"] != "Europe/Moscow"
+            or cutoff.astimezone(MOSCOW).date().isoformat() != value["digest_date"]):
+        raise ValueError("manual digest requires messages and the receiver's Moscow date")
     if "llm_usage" in value:
         if total == 0:
             raise ValueError("empty digest must not contain llm_usage")

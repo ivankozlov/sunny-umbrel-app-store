@@ -4,10 +4,11 @@ Umbrel package for a narrowly scoped Telegram user-session client. It was releas
 through a Community App Store; public distribution was withdrawn on 2026-08-14 and
 restored on 2026-08-17.
 It is bound to 1–16 immutable groups/supergroups and, since `0.2.13` (2026-09-13),
-runs in a daily mode: every 5 minutes it only checks the receiver connection, and it
-touches Telegram only in the 08:00–09:45 Moscow-time window announced by the receiver,
-where it creates one combined daily digest through OpenRouter and then marks those groups
-read up to their latest message once. Mentions are no longer collected or forwarded.
+runs in a daily mode. Every five minutes it checks the receiver. During the
+08:00–09:45 Moscow-time window the app creates a combined digest through OpenRouter
+and marks the selected groups read once. Explicit owner actions, including Telegram
+session recovery, and pending monitor work can also contact Telegram. Mentions are
+no longer collected or forwarded.
 
 Up to `0.2.12` the collector cleared read state about once a minute and forwarded bounded
 native-mention events to Sunny, with the daily digest accepted at 03:00–04:45 in the
@@ -406,6 +407,41 @@ OpenRouter key, or upload credentials requires factory reset and a new receiver
 generation. Replacing only a failing VLESS/REALITY route uses the locked-page VPN
 repair form and preserves all of that state.
 
+### Making an issue on demand (0.3.3)
+
+On the protected page, press **Сделать выпуск прямо сейчас** and confirm with a
+passkey. This collects new messages since the last accepted issue and uses the
+same OpenRouter policy and Sunny destination. An empty run reports back locally.
+Read acknowledgements are opt-in for each click. They stop at accepted chat
+boundaries and start only after the receiver acknowledges the issue. This does
+not disable automatic morning acknowledgements.
+
+Multiple issues can share a day. Before 08:00 Moscow time a manual issue leaves
+the automatic morning run due. From 08:00 onward it covers that day. A fresh
+manual request is required for another run. The receiver and consumer must
+support manual issues before enabling this client.
+
+### Recovering a lost session for the same Telegram account (0.3.3)
+
+Use this only for an active, locked installation after the old **Sunny Umbrel**
+device is gone. Keep the existing vault, receiver registration and checkpoints.
+The operator supplies the source-specific owner binding from trusted Sunny
+configuration to `python -m sunny_digest.main bind-owner` via stdin in the guardian
+container (UID 1000). The default is a read-only check. With `--apply` the command
+creates the binding exclusively. It refuses to overwrite a different owner.
+The input is a JSON object with `source_id` and `sha256`, the lowercase SHA-256
+hex digest of UTF-8 `sunny-relogin-v1:<source UUID>:<decimal owner Telegram ID>`.
+The original account must be established independently of the new login.
+
+Open the trusted HTTPS page, unlock and choose **Повторный вход в Telegram**.
+Confirm the old device is absent and allow one lookup of up to 500 dialogs.
+Enter the original phone number, code and, if requested, Telegram password.
+Confirm each step with a passkey. An interrupted attempt expires after ten minutes
+or on restart. If prompted, inspect Telegram Devices and revoke any orphaned login.
+The new account must match the binding and include every original group. Recovery
+refreshes session-specific access hashes without reading history, marking messages
+read, activating a baseline or sending a digest. The normal schedule continues.
+
 ### Replacing a failing VPN route after chat lock
 
 Paste a fresh HTTPS VLESS/REALITY subscription into the password field on the locked
@@ -516,6 +552,9 @@ model policy. The guardian renders one issue from those responses and preserves
 source references within each batch. If the batch limit is reached, the issue
 reports the remaining history and advances only through the processed range.
 The morning window, vault and collector wire `0.2.1` stay the same.
+
+The disabled `0.3.3` candidate adds owner-bound locked session recovery and on-demand issues.
+The collector wire remains `0.2.1`.
 
 Never overwrite a version tag, use a mutable tag without its digest, or enable the
 app before both the repository and image are available through the explicitly approved

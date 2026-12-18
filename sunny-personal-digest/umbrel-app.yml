@@ -1,17 +1,18 @@
 manifestVersion: 1
 id: sunny-personal-digest
-disabled: false
+disabled: true
 category: automation
 name: Sunny Personal Chats
-version: "0.3.2"
+version: "0.3.3"
 tagline: One daily digest and morning read receipts for selected chats
 description: >-
   Resolves message links for only the explicitly selected Telegram groups.
-  Telegram is touched only in a daily 08:00–09:45 Moscow-time window: the app
+  During the daily 08:00–09:45 Moscow-time window the app
   creates one combined digest through OpenRouter over a pinned SSH connection,
   then marks those groups read up to their latest message once, leaving mention
-  badges in place. Outside the window it only checks the receiver connection
-  every 5 minutes. Mentions are not forwarded to Sunny.
+  badges in place. It checks the receiver every 5 minutes. Owner actions and
+  pending monitoring work may also contact Telegram outside that window.
+  Mentions are not forwarded to Sunny.
 
 
   Credentials and selected-chat policy are encrypted locally. A fixed trusted
@@ -26,11 +27,12 @@ description: >-
   only after a public multi-architecture GHCR image has been published, verified,
   and pinned by immutable digest.
 releaseNotes: >-
-  Complete link labels in the “More” section of the rich digest: items wrap
-  onto another line instead of ending mid-sentence. Security candidate:
-  encrypted vault, separate guardian/model/web roles, passkey-bound administrative
-  operations and manual unlock after guardian restart. Migrating plaintext data
-  requires explicit confirmation. Rollback to plaintext is unsupported.
+  Request an issue at any time with a passkey. Only new messages are included.
+  Read acknowledgements are optional for manual runs.
+  Recover a lost Telegram session with a passkey after the operator binds the
+  original Sunny account. A confirmed login can refresh access to the same
+  groups once, preserving settings and delivery history. No factory reset or
+  new baseline is required.
   Installation remains disabled pending Linux, HTTPS, owner-passkey and
   immutable multi-architecture release acceptance.
   The collector wire protocol remains 0.2.1.

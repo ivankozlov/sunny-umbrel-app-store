@@ -48,7 +48,7 @@ RECORD_NAMES = frozenset({
     "credentials.json", "telegram.session.txt", "setup-state.json",
     "dialog-candidates.json", "chat-locked", "upload-ed25519",
     "upload-ed25519.pub", "openrouter-ed25519", "openrouter-ed25519.pub",
-    "mihomo/active-node.json", "mihomo/node-origin.json",
+    "mihomo/active-node.json", "mihomo/node-origin.json", "telegram-relogin-pending",
 })
 
 

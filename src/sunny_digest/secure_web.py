@@ -30,7 +30,7 @@ _OPERATIONS = frozenset({
     "unlock", "lock", "configure", "activate_monitoring", "renew_consent",
     "extend_chats", "replace_vpn", "revoke_and_reset",
     "acknowledge_manual_revocation", "passkey_add", "passkey_remove",
-    "change_passphrase", "view_status", "migration_resume", "select_chats",
+    "change_passphrase", "view_status", "migration_resume", "select_chats", "telegram_relogin", "manual_digest",
 })
 _VIEW_STEPS = frozenset({
     "send_code", "submit_code", "submit_password", "resolve_chat_links",
@@ -105,11 +105,104 @@ def _operation_form(operation: str, title: str, fields: str = "") -> str:
             '<button type="submit">Подтвердить passkey</button></form></details>')
 
 
+def _relogin(status: Dict[str, Any]) -> str:
+    stage = status.get("relogin_stage")
+    if not stage:
+        return ""
+    if stage == "done":
+        return ('<p class="notice">Вход в Telegram подтверждён. Группы, настройки и история доставки '
+                'сохранены. Сбор продолжится по обычному расписанию.</p>')
+    notice = ""
+    if status.get("relogin_check_device"):
+        notice = ('<p class="warn">Вход прервался. В Telegram откройте «Настройки» → «Устройства». '
+                  'Если появилась новая сессия Sunny Umbrel, завершите её перед повторной попыткой.</p>')
+    if stage == "unbound":
+        return notice + ('<details><summary>Повторный вход в Telegram</summary>'
+                         '<p>Сначала привяжите эту установку к аккаунту владельца на сервере Sunny. '
+                         'Сбрасывать настройки не нужно.</p></details>')
+    if not status.get("consent_active"):
+        return notice + '<p>Для повторного входа в Telegram продлите согласие на обработку сообщений.</p>'
+    errors = {
+        "expired": "Время входа истекло. Запросите новый код.",
+        "gate": "Не удалось сверить историю доставки с Sunny. Проверьте соединение с сервером.",
+        "route": "Не удалось подключиться к Telegram через VPN. Проверьте маршрут.",
+        "still_active": "Telegram подтвердил прежнюю сессию. Повторный вход не нужен.",
+        "send": "Telegram не прислал код. Проверьте номер и повторите попытку позже.",
+        "code": "Не удалось подтвердить код. Начните вход заново.",
+        "password": "Не удалось подтвердить пароль. Начните вход заново.",
+        "probe": "Telegram не подтвердил новую сессию. Попробуйте позже.",
+        "account": "Это другой аккаунт. Войдите в Telegram с прежним номером.",
+        "groups": "Не удалось подтвердить доступ ко всем группам. Проверьте их в Telegram.",
+    }
+    if status.get("relogin_error"):
+        message = errors.get(status["relogin_error"], "Не удалось войти. Попробуйте позже.")
+        notice += f'<p class="warn">{message} Настройки сохранены.</p>'
+    form = ('<form class="secure-operation" method="post" autocomplete="off" '
+            'data-operation="telegram_relogin"><input type="hidden" name="step" value="')
+    if stage == "start":
+        opened = " open" if notice else ""
+        return f"""<details{opened}><summary>Повторный вход в Telegram</summary>
+{notice}<p>Войдите в прежний аккаунт. Группы, настройки и история доставки сохранятся.
+Каждый шаг нужно подтвердить ключом доступа (passkey).</p>
+{form}start">
+<label>Номер телефона с кодом страны<input type="tel" name="phone" placeholder="+79991234567"
+ pattern="[+][0-9]{{7,15}}" required></label>
+<label class="check"><input type="checkbox" name="removed" value="yes" required>
+В Telegram в разделе «Устройства» нет активной сессии Sunny Umbrel.</label>
+<label class="check"><input type="checkbox" name="dialogs" value="yes" required>
+Разрешаю один раз получить до 500 диалогов для восстановления доступа к прежним группам.
+Telegram передаст последние сообщения. Sunny не сохранит их и не отметит прочитанными.</label>
+<button type="submit">Запросить код</button></form></details>"""
+    if stage == "code":
+        fields = ('<label>Код из Telegram<input type="password" name="code" inputmode="numeric" '
+                  'autocomplete="one-time-code" pattern="[0-9]{4,10}" required></label>')
+    elif stage == "password":
+        fields = '<label>Пароль двухэтапной проверки Telegram<input type="password" name="password" required></label>'
+    else:
+        return ""
+    return (notice + '<h2>Вход в Telegram</h2><p>Завершите вход в течение 10 минут после запроса кода.</p>'
+            + form + stage + '">' + fields + '<button type="submit">Подтвердить вход</button></form>'
+            + form + 'cancel"><button class="secondary" type="submit">Отменить вход</button></form>')
+
+
+def _manual_digest(status: Dict[str, Any]) -> str:
+    if (status.get("phase") != "chat_locked" or not status.get("monitoring_active")
+            or not status.get("consent_active") or status.get("revocation_required")
+            or status.get("relogin_stage") in {"code", "password"}):
+        return ""
+    outcome = status.get("manual_result")
+    if outcome == "running":
+        return ('<section class="relogin" id="manual-running" role="status"><h2>Собираю выпуск…</h2>'
+                '<p>Статус обновится автоматически. Страницу можно закрыть.</p>'
+                '<a href="/">Обновить статус</a></section>')
+    messages = {
+        "empty": "Новых сообщений для выпуска нет. В «Чаты» ничего не отправлено.",
+        "accepted": "Sunny принял выпуск для отправки в «Чаты».",
+        "read": "Sunny принял выпуск для отправки в «Чаты». Сообщения отмечены прочитанными.",
+        "partial": "Sunny принял выпуск. Не удалось подтвердить пометку прочитанным во всех группах.",
+        "expired": "Время подтверждения истекло. Запустите выпуск ещё раз.",
+        "failed": "Не удалось подтвердить выпуск. Проверьте статус ниже и повторите запуск.",
+    }
+    note = f'<p class="notice" role="status">{messages[outcome]}</p>' if outcome in messages else ""
+    return f"""<section class="relogin"><h2>Выпуск вне расписания</h2>{note}
+<p>Sunny обработает новые сообщения через OpenRouter и пришлёт выпуск в «Чаты».
+Если новых сообщений нет, выпуск не придёт.</p>
+<p>С 08:00 МСК выпуск засчитывается за сегодня. Подтвердите запуск ключом доступа (passkey).</p>
+<form class="secure-operation" method="post" data-operation="manual_digest">
+<label class="check"><input type="checkbox" name="mark_read" value="yes">
+Отметить прочитанным всё до последнего обработанного сообщения в каждой группе</label>
+<button type="submit">Сделать выпуск прямо сейчас</button></form></section>"""
+
+
 def _content(status: Dict[str, Any], csrf: str) -> str:
     state = status.get("security_state", "unavailable")
     origin = html.escape(status.get("trusted_origin", ""), quote=True)
     result = [f'<div id="secure-root" data-csrf="{csrf}" data-origin="{origin}">']
     if state == "unlocked" and status.get("view_authorized"):
+        result.append(_manual_digest(status))
+        recovery = _relogin(status)
+        if recovery:
+            result.append(f'<section class="relogin">{recovery}</section>')
         legacy = render_status(status, csrf)
         legacy = legacy.replace('<input name="openrouter_model" placeholder="provider/model" required>',
                                 '<input name="openrouter_model" value="anthropic/claude-opus-5.5" readonly>')

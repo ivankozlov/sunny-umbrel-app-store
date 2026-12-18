@@ -324,7 +324,7 @@ class TestBugNativePackageFixture20261020(unittest.TestCase):
             # the real public files into a separate frozen context.
             with mock.patch.object(check_native_release, "command", side_effect=git_inventory):
                 manifest = check_native_release.freeze(ROOT, context)
-            self.assertEqual(manifest["unittest_count"], 532)
+            self.assertEqual(manifest["unittest_count"], 561)
             check_native_release.audit_context(context)
             self.assertTrue((context / "CLAUDE.md").is_symlink())
             self.assertEqual((context / "CLAUDE.md").readlink(), Path("AGENTS.md"))

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from .contracts import (
+    MOSCOW,
     build_digest_upload,
     build_monitor_upload,
     canonical_digest_bytes,
@@ -1663,6 +1664,10 @@ class Collector:
                     # revocation warning must not depend on a clean child exit.
                     logout_confirmed = False
                 finally:
+                    # The normal logout only covers the canonical session. A
+                    # crashed sign-in may have created a second Telegram device.
+                    if self.paths.telegram_relogin_pending.exists():
+                        logout_confirmed = False
                     unlink_atomic_material(self.paths.reset_files())
                     self.paths.remove_empty_vpn_dir()
                     if logout_confirmed:
@@ -2110,19 +2115,22 @@ class Collector:
         self, state: Dict[str, Any], gateway: Any, session: str,
         chats: List[Dict[str, Any]], revoked: asyncio.Event, source_id: str,
         chat_ids: List[int], gate: Dict[str, Any], gate_received_mono: float,
+        *, limits: Optional[Dict[int, int]] = None,
     ) -> tuple[Dict[str, Any], List[int]]:
         by_id = {row["chat_id"]: row for row in chats}
         targets: List[tuple[int, PeerSpec, int]] = []
-        expected: Dict[int, int] = {}
+        expected: Dict[int, tuple[int, int]] = {}
         for cursor in state["chats"]:
             pending = cursor["read_pending_through_message_id"]
-            if pending <= cursor["read_acked_through_message_id"]:
+            # Не потерять хвост утренней пометки за границей ручного выпуска.
+            through = pending if limits is None else min(pending, limits.get(cursor["chat_id"], 0))
+            if through <= cursor["read_acked_through_message_id"]:
                 continue
             chat = by_id[cursor["chat_id"]]
             targets.append((
-                cursor["chat_id"], PeerSpec.from_dict(chat["peer"]), pending,
+                cursor["chat_id"], PeerSpec.from_dict(chat["peer"]), through,
             ))
-            expected[cursor["chat_id"]] = pending
+            expected[cursor["chat_id"]] = (pending, through)
         if targets:
             await self._assert_active(
                 revoked, source_id, chat_ids,
@@ -2148,9 +2156,11 @@ class Collector:
                 for chat_id in succeeded:
                     latest_row = next(
                         row for row in latest["chats"] if row["chat_id"] == chat_id)
-                    if latest_row["read_pending_through_message_id"] != expected[chat_id]:
+                    pending, through = expected[chat_id]
+                    if latest_row["read_pending_through_message_id"] != pending:
                         raise RuntimeError("read acknowledgement target changed")
-                    latest_row["read_acked_through_message_id"] = expected[chat_id]
+                    latest_row["read_acked_through_message_id"] = max(
+                        latest_row["read_acked_through_message_id"], through)
                 atomic_write_json(self.paths.watch_state, latest)
                 state = latest
         else:
@@ -2168,10 +2178,24 @@ class Collector:
 
     async def _fresh_gate(
         self, transport: Any, source_id: str, chat_ids: List[int],
-        revoked: asyncio.Event,
+        revoked: asyncio.Event, *, manual: bool = False,
     ) -> tuple[Dict[str, Any], float]:
-        gate = await transport.gate(source_id, chat_ids, revoked)
+        request = transport.manual_gate if manual else transport.gate
+        gate = await request(source_id, chat_ids, revoked)
         validate_gate(gate, chat_ids)
+        digest = gate["digest"]
+        if manual != (digest["reason"] == "manual"):
+            raise ReceiverChainError("receiver gate mode mismatch")
+        if manual:
+            now = parse_utc(gate["server_time"], "server_time")
+            local = now.astimezone(MOSCOW)
+            end = parse_utc(digest["accept_until"], "accept_until")
+            midnight = (local + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+            if (not digest["due"] or gate["timezone"] != "Europe/Moscow"
+                    or digest["digest_date"] != local.date().isoformat()
+                    or not self._in_digest_window(gate)
+                    or not now < end <= min(now + timedelta(hours=1), midnight)):
+                raise ReceiverChainError("invalid manual issue window")
         received = self.monotonic()
         await self._assert_active(
             revoked, source_id, chat_ids, self._generated_at(gate, received))
@@ -2408,6 +2432,7 @@ class Collector:
     async def _run_morning_read_ack(
         self, gate: Dict[str, Any], gate_received_mono: float, gateway: Any,
         settings: Dict[str, Any], session: str, revoked: asyncio.Event,
+        *, limits: Optional[Dict[int, int]] = None,
     ) -> List[int]:
         """Утренняя пометка прочитанным до последнего сообщения каждого чата.
 
@@ -2436,10 +2461,15 @@ class Collector:
         selected = [
             (row["chat_id"], PeerSpec.from_dict(row["peer"]))
             for row in chats if row["chat_id"] not in awaiting
+            and (limits is None or row["chat_id"] in limits)
         ]
         tops: Any = {}
         top_failures: Any = []
-        if selected:
+        if limits is not None:
+            # Ручная пометка — только до принятых границ, без свежего
+            # запроса вершин, который захватил бы следующие сообщения.
+            tops = limits
+        elif selected:
             await self._assert_active(
                 revoked, source_id, chat_ids,
                 self._generated_at(gate, gate_received_mono),
@@ -2476,15 +2506,18 @@ class Collector:
                 atomic_write_json(self.paths.watch_state, state)
         state, read_failures = await self._retry_read_acks(
             state, gateway, session, chats, revoked, source_id, chat_ids,
-            gate, gate_received_mono,
+            gate, gate_received_mono, limits=limits,
         )
         unconfirmed = set(top_failures) | set(read_failures) | awaiting
+        if limits is not None:
+            unconfirmed.update(row["chat_id"] for row in state["chats"]
+                               if row["read_acked_through_message_id"] < limits.get(row["chat_id"], 0))
         return [chat_id for chat_id in chat_ids if chat_id in unconfirmed]
 
     async def _run_morning_pass(
         self, gate: Dict[str, Any], gate_received_mono: float, transport: Any,
         gateway: Any, settings: Dict[str, Any], credentials: Dict[str, Any],
-        session: str, revoked: asyncio.Event,
+        session: str, revoked: asyncio.Event, *, manual_read: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Утренний проход: сначала выпуск, затем пометка прочитанным.
 
@@ -2501,10 +2534,11 @@ class Collector:
         chat_ids = [row["chat_id"] for row in settings["chats"]]
         changes: Dict[str, Any] = {}
         digest_error: Optional[str] = None
+        manual_limits = {} if manual_read else None
         try:
             result, message_count = await self._run_digest(
                 gate, gate_received_mono, transport, gateway, settings,
-                credentials, session, revoked,
+                credentials, session, revoked, manual_limits=manual_limits,
             )
         except ReceiverChainError:
             raise
@@ -2528,7 +2562,21 @@ class Collector:
         ack_error: Optional[str] = None
         ack_failed = 0
         ack_key = self._read_ack_key(gate, source_id, chat_ids)
-        if self._read_ack_done != ack_key:
+        if manual_read is not None:
+            if manual_limits and not digest_error:
+                try:
+                    failed = await self._run_morning_read_ack(
+                        gate, gate_received_mono, gateway, settings, session, revoked,
+                        limits=manual_limits)
+                except Exception as exc:
+                    ack_error = type(exc).__name__
+                    changes.update(read_ack_result="error", read_ack_error_type=ack_error)
+                    ack_failed = len(manual_limits)
+                else:
+                    ack_failed = len(failed)
+                    changes.update(read_ack_result="read_ack_partial" if failed else "read_acked",
+                                   read_ack_error_type=None)
+        elif self._read_ack_done != ack_key:
             previous = self._read_ack_attempts
             attempt, ticks = (
                 previous[1:] if previous is not None and previous[0] == ack_key
@@ -2583,9 +2631,12 @@ class Collector:
         if not self.paths.acknowledged.exists():
             return None
         value = read_json(self.paths.acknowledged, max_bytes=32 * 1024)
-        if set(value) != {
+        fields = {
                 "schema", "source_id", "sequence", "content_sha256",
-                "digest_date", "cursors"}:
+                "digest_date", "cursors"}
+        if value.get("before_morning") is True:
+            fields.add("before_morning")
+        if set(value) != fields:
             raise ValueError("digest checkpoint has unexpected fields")
         if (value["schema"] != DIGEST_ACKNOWLEDGED_SCHEMA
                 or value["source_id"] != source_id
@@ -2609,10 +2660,13 @@ class Collector:
                 raise ValueError("digest checkpoint cursor is invalid")
         return value
 
-    def _save_digest_ack(self, payload: Dict[str, Any]) -> None:
+    def _save_digest_ack(self, payload: Dict[str, Any], manual_limits=None) -> Dict[str, Any]:
         validate_digest_upload(payload)
-        atomic_write_json(self.paths.acknowledged, {
+        before = (payload.get("manual") and
+                  parse_utc(payload["cutoff_at"], "cutoff_at").astimezone(MOSCOW).hour < 8)
+        checkpoint = {
             "schema": DIGEST_ACKNOWLEDGED_SCHEMA,
+            **({"before_morning": True} if before else {}),
             "source_id": payload["source_id"],
             "sequence": payload["sequence"],
             "content_sha256": payload["content_sha256"],
@@ -2622,7 +2676,12 @@ class Collector:
                  "through_message_id": row["through_message_id"]}
                 for row in payload["chat_ranges"]
             ],
-        })
+        }
+        atomic_write_json(self.paths.acknowledged, checkpoint)
+        if manual_limits is not None and payload.get("manual"):
+            manual_limits.update({row["chat_id"]: row["through_message_id"]
+                                  for row in payload["chat_ranges"] if row["message_count"]})
+        return checkpoint
 
     @staticmethod
     def _digest_position(section: Dict[str, Any]) -> tuple[Any, ...]:
@@ -2670,17 +2729,8 @@ class Collector:
                   - date.fromisoformat(acknowledged["digest_date"])).days - 1
         return lookback + timedelta(days=max(0, missed))
 
-    async def _run_digest(
-        self, gate: Dict[str, Any], gate_received_mono: float, transport: Any,
-        gateway: Any, settings: Dict[str, Any], credentials: Dict[str, Any],
-        session: str, revoked: asyncio.Event,
-    ) -> tuple[str, int]:
-        source_id = settings["source_id"]
-        chats = settings["chats"]
-        chat_ids = [row["chat_id"] for row in chats]
-        acknowledged = self._load_digest_ack(source_id, chat_ids)
-        pending_raw = self._read_pending(self.paths.pending, "digest")
-        pending_value = json.loads(pending_raw.decode("utf-8")) if pending_raw else None
+    def _verify_digest_chain(self, gate, chat_ids, acknowledged, pending_value) -> bool:
+        """Check the receiver position without advancing or deleting a checkpoint."""
         base = self._digest_base(acknowledged, chat_ids)
         allowed = {base}
         stale_local_pending = False
@@ -2714,6 +2764,22 @@ class Collector:
         )
         if remote not in allowed and settled_remote not in allowed:
             raise ReceiverChainError("receiver digest chain rolled back or jumped")
+        return stale_local_pending
+
+    async def _run_digest(
+        self, gate: Dict[str, Any], gate_received_mono: float, transport: Any,
+        gateway: Any, settings: Dict[str, Any], credentials: Dict[str, Any],
+        session: str, revoked: asyncio.Event, *, manual_limits=None,
+    ) -> tuple[str, int]:
+        manual = gate["digest"]["reason"] == "manual"
+        source_id = settings["source_id"]
+        chats = settings["chats"]
+        chat_ids = [row["chat_id"] for row in chats]
+        acknowledged = self._load_digest_ack(source_id, chat_ids)
+        pending_raw = self._read_pending(self.paths.pending, "digest")
+        pending_value = json.loads(pending_raw.decode("utf-8")) if pending_raw else None
+        stale_local_pending = self._verify_digest_chain(gate, chat_ids, acknowledged, pending_value)
+        remote = self._digest_position(gate["digest"])
         if stale_local_pending:
             async with self.state_lock:
                 self._assert_active_locked(
@@ -2730,17 +2796,28 @@ class Collector:
                         revoked, source_id, chat_ids,
                         self._generated_at(gate, gate_received_mono),
                     )
-                    self._save_digest_ack(pending_value)
+                    acknowledged = self._save_digest_ack(pending_value, manual_limits)
                     safe_unlink(self.paths.pending)
-                acknowledged = pending_value
+                if manual and pending_value.get("manual"):
+                    return "confirmed_manual_digest", pending_value["total_message_count"]
                 pending_raw = None
             else:
                 same_plan = (
                     gate["digest"]["digest_date"] == pending_value["digest_date"]
                     and gate["timezone"] == pending_value["timezone"])
+                # После сверки с прежней головой известно, что приёмник
+                # файл не принял. Не отправлять ручной выпуск фоновым тиком
+                # и не повторять просроченную попытку за пределами её окна.
+                if (manual != pending_value.get("manual", False)
+                        or (manual and parse_utc(gate["server_time"], "server_time")
+                            - parse_utc(pending_value["cutoff_at"], "cutoff_at") >= timedelta(hours=1))):
+                    same_plan = False
                 if not same_plan and gate["digest"]["due"]:
-                    safe_unlink(self.paths.pending)
+                    # Preserve the old checkpoint until atomic replacement,
+                    # including on a failed or empty manual attempt.
                     pending_raw = None
+                elif not manual and pending_value.get("manual"):
+                    return "pending_digest_not_due", 0
                 elif not same_plan:
                     raise ReceiverChainError(
                         "pending digest does not match remote plan")
@@ -2755,7 +2832,7 @@ class Collector:
                             revoked, source_id, chat_ids,
                             self._generated_at(gate, gate_received_mono),
                         )
-                        self._save_digest_ack(pending_value)
+                        self._save_digest_ack(pending_value, manual_limits)
                         safe_unlink(self.paths.pending)
                     return "uploaded_pending_digest", pending_value["total_message_count"]
         if not gate["digest"]["due"]:
@@ -2763,14 +2840,16 @@ class Collector:
 
         if acknowledged is not None:
             last_day = date.fromisoformat(acknowledged["digest_date"])
-            if date.fromisoformat(gate["digest"]["digest_date"]) <= last_day:
+            day = date.fromisoformat(gate["digest"]["digest_date"])
+            if day < last_day or (day == last_day and not manual and not acknowledged.get("before_morning")):
                 raise ReceiverChainError("receiver digest date did not advance")
         now_mono = self.monotonic()
         sequence = gate["digest"]["next_sequence"]
-        if (self._last_attempt and self._last_attempt[0] == sequence
+        if (not manual and self._last_attempt and self._last_attempt[0] == sequence
                 and now_mono - self._last_attempt[1] < 300):
             return "digest_cooldown", 0
-        self._last_attempt = (sequence, now_mono)
+        if not manual:
+            self._last_attempt = (sequence, now_mono)
         # Ключ канала рождается на каждой попытке выпуска, а не только там,
         # где нашлись сообщения: сутки без сообщений — законный выпуск, и на
         # свежем экземпляре публичный ключ иначе не появлялся бы в интерфейсе
@@ -3104,6 +3183,8 @@ class Collector:
             revoked, source_id, chat_ids,
             self._generated_at(gate, gate_received_mono),
         )
+        if manual and not total:
+            return "manual_empty", 0
         usage_kwargs = ({"llm_usage": llm_usage}
                         if llm_usage is not None else {})
         payload = build_digest_upload(
@@ -3147,7 +3228,7 @@ class Collector:
                 revoked, source_id, chat_ids,
                 self._generated_at(gate, gate_received_mono),
             )
-            self._save_digest_ack(payload)
+            self._save_digest_ack(payload, manual_limits)
             safe_unlink(self.paths.pending)
         self._last_attempt = None
         return "uploaded_digest", total
@@ -3189,7 +3270,12 @@ class Collector:
         finally:
             self._maybe_start_vpn_reresolve()
 
-    async def _run_once_locked(self) -> Dict[str, Any]:
+    async def run_manual_digest(self, *, mark_read: bool) -> Dict[str, Any]:
+        # Отдельный вход только из подписанной операции Guardian. Никаких
+        # фоновых повторов или запуска замены маршрута после нажатия.
+        return await self._run_once_locked(manual_read=mark_read)
+
+    async def _run_once_locked(self, *, manual_read: Optional[bool] = None) -> Dict[str, Any]:
         """Тик раз в пять минут: Telegram — только когда без него нельзя.
 
         13.09.2026: поминутный проход по Telegram держал аккаунт Ивана
@@ -3226,13 +3312,16 @@ class Collector:
                     chat_ids = [row["chat_id"] for row in settings["chats"]]
                     upload_config = dict(settings["upload"])
                 transport = self.transport_factory(self.paths, upload_config)
+                manual = manual_read is not None
                 gate, gate_received_mono = await self._fresh_gate(
-                    transport, source_id, chat_ids, revoked)
+                    transport, source_id, chat_ids, revoked, manual=manual)
                 watch = self._load_watch_state(source_id, chat_ids)
                 self._verify_monitor_chain(
                     watch, gate,
                     self._read_pending(self.paths.monitor_pending, "monitor"))
                 service = self._monitor_service_needed(watch, gate)
+                if manual and service:
+                    raise ReceiverChainError("finish activation before manual issue")
                 if not service and not self._morning_pass_needed(
                         gate, source_id, chat_ids):
                     return self._write_status(
@@ -3290,9 +3379,10 @@ class Collector:
                     )
                 changes = await self._run_morning_pass(
                     gate, gate_received_mono, transport, gateway, settings,
-                    credentials, session, revoked,
+                    credentials, session, revoked, manual_read=manual_read,
                 )
-                self._note_telegram_contact(contact)
+                if not manual:
+                    self._note_telegram_contact(contact)
                 changes["failed_chat_count"] = max(
                     failed_chat_count, changes["failed_chat_count"])
                 changes["last_error_type"] = (
@@ -3320,7 +3410,8 @@ class Collector:
                 # только отказ самого Telegram: разрыв цепочки приёмника,
                 # сбой VPN или выгрузки, случившийся до первой операции или
                 # после ответившей, о маршруте ничего не говорит.
-                self._note_telegram_contact(contact)
+                if manual_read is None:
+                    self._note_telegram_contact(contact)
                 return self._write_status(
                     last_run_at=self.clock().isoformat(), last_result="error",
                     last_error_type=type(exc).__name__,

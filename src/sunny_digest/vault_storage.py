@@ -19,6 +19,7 @@ RECORD_NAMES = {
     "settings": "settings.json", "chat_display": "chat-display.json",
     "digest_style": "digest-style.json", "known_hosts": "known_hosts",
     "credentials": "credentials.json", "telegram_session": "telegram.session.txt",
+    "telegram_relogin_pending": "telegram-relogin-pending",
     "setup_state": "setup-state.json", "dialog_candidates": "dialog-candidates.json",
     "chat_locked": "chat-locked", "upload_key": "upload-ed25519",
     "upload_public_key": "upload-ed25519.pub", "openrouter_key": "openrouter-ed25519",
