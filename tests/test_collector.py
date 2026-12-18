@@ -317,6 +317,8 @@ class FakeGateway:
         self.snapshot_calls = 0
         self.peer_tops_calls = 0
         self.read_batches = []
+        self.topic_batches = []
+        self.topic_failures = []
         self.boundary_calls = []
         self.boundary = {chat_id: 0 for chat_id in CHAT_IDS}
         self.fetch_calls = []
@@ -366,11 +368,14 @@ class FakeGateway:
         }
         return tops, [row[0] for row in selected if row[0] in self.top_failures]
 
-    async def acknowledge_reads(self, _session, targets):
+    async def acknowledge_reads(self, _session, targets, *, topics_only=()):
         self.trace.append("read_batch")
-        self.read_batches.append(targets)
+        peers = [row for row in targets if row[0] not in topics_only]
+        if peers:
+            self.read_batches.append(peers)
+        self.topic_batches.append([(row[0], row[2]) for row in targets])
         succeeded = [row[0] for row in targets if row[0] not in self.read_failures]
-        return succeeded, list(self.read_failures)
+        return succeeded, list(self.read_failures), list(self.topic_failures)
 
     async def boundary_cursor(self, _session, peer, not_before):
         chat_id = peer.telegram_chat_id()
@@ -1937,6 +1942,7 @@ class CollectorV2Tests(unittest.IsolatedAsyncioTestCase):
             first = await collector.run_once()
 
             self.assertEqual(first["last_result"], "baseline_read_pending")
+            self.assertEqual(first["read_ack_result"], "read_ack_partial")
             self.assertEqual(read_json(paths.watch_state)["phase"],
                              "baseline_read_pending")
             self.assertEqual(gateway.snapshot_calls, 1)
@@ -2826,6 +2832,100 @@ class TestBugOnlinePresence20260913(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await collector.run_once())["last_result"], "idle")
             self.assertEqual(gateway.peer_tops_calls, 2)
 
+    async def test_unconfirmed_topics_retry_without_new_messages_or_peer_replay(self):
+        for restart in (False, True):
+            with self.subTest(restart=restart), tempfile.TemporaryDirectory() as temporary:
+                paths = make_paths(Path(temporary))
+                seed_locked(paths, watch_phase="active")
+                gateway = FakeGateway(paths)
+                a, b = CHAT_IDS
+                gateway.tops = {a: 41, b: 20}
+                gateway.topic_failures = [a]
+                transport = FakeTransport(paths, self._gate("2026-08-04T05:10:00Z"))
+                collector = collector_for(paths, gateway, transport)
+                first = await collector.run_once()
+                self.assertEqual(first["read_ack_result"], "read_ack_partial")
+                self.assertEqual(first["failed_chat_count"], 1)
+                self.assertEqual(read_json(paths.watch_state)["chats"][0][
+                    "read_acked_through_message_id"], 41)
+                self.assertEqual(gateway.topic_batches, [[(a, 41), (b, 20)]])
+                if restart:
+                    collector = collector_for(paths, gateway, transport)
+                gateway.topic_failures = []
+                transport.value = self._gate("2026-08-04T05:15:00Z")
+                self.assertEqual((await collector.run_once())["read_ack_result"], "read_acked")
+                self.assertEqual(gateway.topic_batches[1], (
+                    [(a, 41), (b, 20)] if restart else [(a, 41)]))
+                self.assertEqual(gateway.read_batches, [[(a, PEERS[0], 41)]])
+                self.assertEqual((await collector.run_once())["last_result"], "idle")
+
+    async def test_legacy_checkpoint_rechecks_real_gateway_and_only_retries_stale_topic(self):
+        from test_telegram_gateway import FakeForumTopic, ForumClient
+
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = make_paths(Path(temporary))
+            seed_locked(paths, watch_phase="active")
+            original = paths.watch_state.read_bytes()
+            client = ForumClient([FakeForumTopic(1, 1, top=8), FakeForumTopic(7, 1, top=9)])
+            client.stuck.add(1)
+            client.page_size = 1
+            gateway = FakeGateway(paths)
+            gateway.tops[CHAT_IDS[1]] = 0
+            telegram = TelethonGateway(1, "a" * 32, {
+                "proxy_type": "socks5", "addr": "127.0.0.1", "port": 7891, "rdns": True})
+            telegram._client = lambda _: client
+            gateway.acknowledge_reads = telegram.acknowledge_reads
+            transport = FakeTransport(paths, self._gate("2026-08-04T05:10:00Z"))
+            collector = collector_for(paths, gateway, transport)
+            first = await collector.run_once()
+            self.assertEqual(first["read_ack_result"], "read_ack_partial")
+            self.assertEqual(first["failed_chat_count"], 1)
+            client.stuck.clear()
+            transport.value = self._gate("2026-08-04T05:15:00Z")
+            self.assertEqual((await collector.run_once())["read_ack_result"], "read_acked")
+            self.assertEqual([(peer.channel_id, topic, limit)
+                              for peer, topic, limit in client.topic_reads],
+                             [(124, 1, 10), (124, 1, 10), (124, 7, 10), (124, 1, 10)])
+            self.assertEqual(client.read_ack_calls, [])
+            self.assertEqual(paths.watch_state.read_bytes(), original)
+            self.assertEqual([row.unread_count for row in client.topics], [0, 0])
+
+    async def test_topic_failure_at_activation_does_not_start_background_retries(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = make_paths(Path(temporary))
+            seed_locked(paths, watch_phase="activation_requested")
+            gateway = FakeGateway(paths)
+            gateway.topic_failures = [CHAT_IDS[0]]
+            transport = FakeTransport(paths, self._gate(
+                "2026-08-04T01:10:00Z", baseline_required=True))
+            collector = collector_for(paths, gateway, transport)
+            first = await collector.run_once()
+            self.assertEqual(first["failed_chat_count"], 1)
+            self.assertEqual(first["read_ack_result"], "read_ack_partial")
+            self.assertEqual(read_json(paths.watch_state)["phase"], "active")
+            idle = await collector.run_once()
+            self.assertEqual(idle["last_result"], "idle")
+            self.assertEqual(idle["read_ack_result"], "read_ack_partial")
+            self.assertEqual(len(gateway.topic_batches), 1)
+            gateway.topic_failures = []
+            transport.value["server_time"] = "2026-08-04T05:10:00Z"
+            self.assertEqual((await collector.run_once())["read_ack_result"], "read_acked")
+            self.assertEqual(gateway.topic_batches[1], [(CHAT_IDS[0], 10)])
+            self.assertEqual(len(gateway.read_batches), 1)
+
+    async def test_bad_topic_partition_cannot_commit_peer_progress(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = make_paths(Path(temporary))
+            seed_locked(paths, watch_phase="active")
+            gateway = FakeGateway(paths)
+            gateway.tops[CHAT_IDS[0]] = 41
+            gateway.topic_failures = [-999]
+            transport = FakeTransport(paths, self._gate("2026-08-04T05:10:00Z"))
+            result = await collector_for(paths, gateway, transport).run_once()
+            self.assertEqual(result["read_ack_result"], "error")
+            self.assertEqual(read_json(paths.watch_state)["chats"][0][
+                "read_acked_through_message_id"], 10)
+
     async def test_active_phase_never_uploads_mentions(self):
         with tempfile.TemporaryDirectory() as temporary:
             paths = make_paths(Path(temporary))
@@ -2905,6 +3005,7 @@ class TestBugOnlinePresence20260913(unittest.IsolatedAsyncioTestCase):
                 paths, gateway, transport, digest_calls).run_once()
 
             self.assertEqual(result["last_result"], "monitor_service_done")
+            self.assertEqual(result["read_ack_result"], "read_acked")
             self.assertEqual(
                 [row["kind"] for row in transport.monitor_uploads], ["baseline"])
             self.assertEqual(len(gateway.read_batches), 1)
@@ -2925,6 +3026,7 @@ class TestBugOnlinePresence20260913(unittest.IsolatedAsyncioTestCase):
             result = await collector_for(paths, gateway, transport).run_once()
 
             self.assertEqual(result["last_result"], "monitor_service_done")
+            self.assertIsNone(result["read_ack_result"])
             self.assertEqual(
                 [row["kind"] for row in transport.monitor_uploads],
                 ["extension_baseline"])
@@ -3128,7 +3230,7 @@ class TestBugStallWithLiveTelegram20260913(unittest.IsolatedAsyncioTestCase):
                 async def snapshot_peer_tops(self, *_args):
                     raise ConnectionError("Connection to Telegram failed")
 
-                async def acknowledge_reads(self, *_args):
+                async def acknowledge_reads(self, *_args, **_kwargs):
                     raise ConnectionError("Connection to Telegram failed")
 
                 async def boundary_cursor(self, *_args):
@@ -3284,9 +3386,9 @@ class TestBugEndlessPartialReadAck20260913(unittest.IsolatedAsyncioTestCase):
                 self._check_route()
                 return await super().snapshot_peer_tops(*args)
 
-            async def acknowledge_reads(self, *args):
+            async def acknowledge_reads(self, *args, **kwargs):
                 self._check_route()
-                return await super().acknowledge_reads(*args)
+                return await super().acknowledge_reads(*args, **kwargs)
 
             async def boundary_cursor(self, *args):
                 self._check_route()
@@ -3357,7 +3459,7 @@ class TestBugEndlessPartialReadAck20260913(unittest.IsolatedAsyncioTestCase):
                 # Вершины Telegram отдаёт, отказывает сама пометка: попытку
                 # тратит только тик, где Telegram ответил хоть на что-то.
                 class BrokenReadGateway(FakeGateway):
-                    async def acknowledge_reads(self, *_args):
+                    async def acknowledge_reads(self, *_args, **_kwargs):
                         raise ConnectionError("Telegram refused")
 
                 gateway = BrokenReadGateway(paths)
@@ -4976,8 +5078,8 @@ class TestBugDigestFairPromptBudget20260927(unittest.IsolatedAsyncioTestCase):
             async def snapshot_peer_tops(self, _session, selected):
                 return ({chat_id: 0 for chat_id, _ in selected}, [])
 
-            async def acknowledge_reads(self, _session, targets):
-                return [chat_id for chat_id, _, _ in targets], []
+            async def acknowledge_reads(self, _session, targets, *, topics_only=()):
+                return [chat_id for chat_id, _, _ in targets], [], []
 
         return SelectorGateway()
 

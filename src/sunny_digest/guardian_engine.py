@@ -346,6 +346,9 @@ class Collector:
         # сбрасывается вместе с `_read_ack_done`; любой исчерпанный лимит
         # закрывает день.
         self._read_ack_attempts: Optional[tuple] = None
+        # В watch_state подтверждена только группа. После обновления или
+        # рестарта в ближайшем разрешённом проходе заново проверяем темы.
+        self._topics_confirmed: Dict[int, int] = {}
         # Pre-lock Telegram metadata access has no authenticated server clock.
         # A single in-process monotonic lease prevents wall-clock rollback from
         # extending setup; restart before chat lock therefore fails closed.
@@ -1693,6 +1696,7 @@ class Collector:
                     self._vpn_reresolve_after_mono = None
                     self._read_ack_done = None
                     self._read_ack_attempts = None
+                    self._topics_confirmed.clear()
         result = self._write_status(
             phase="fresh", configured=False, chat_locked=False,
             consent_active=False, pending_digest_upload=False,
@@ -1737,6 +1741,7 @@ class Collector:
             self._vpn_reresolve_after_mono = None
             self._read_ack_done = None
             self._read_ack_attempts = None
+            self._topics_confirmed.clear()
             return self._write_status(
                 phase="fresh", configured=False, chat_locked=False,
                 consent_active=False, pending_digest_upload=False,
@@ -2157,34 +2162,43 @@ class Collector:
         chats: List[Dict[str, Any]], revoked: asyncio.Event, source_id: str,
         chat_ids: List[int], gate: Dict[str, Any], gate_received_mono: float,
         *, limits: Optional[Dict[int, int]] = None,
+        check_topics: Optional[Dict[int, int]] = None,
     ) -> tuple[Dict[str, Any], List[int]]:
         by_id = {row["chat_id"]: row for row in chats}
         targets: List[tuple[int, PeerSpec, int]] = []
+        topics_only: set[int] = set()
         expected: Dict[int, tuple[int, int]] = {}
         for cursor in state["chats"]:
+            chat_id = cursor["chat_id"]
             pending = cursor["read_pending_through_message_id"]
             # Не потерять хвост утренней пометки за границей ручного выпуска.
-            through = pending if limits is None else min(pending, limits.get(cursor["chat_id"], 0))
+            through = pending if limits is None else min(pending, limits.get(chat_id, 0))
+            peer = PeerSpec.from_dict(by_id[chat_id]["peer"])
             if through <= cursor["read_acked_through_message_id"]:
-                continue
-            chat = by_id[cursor["chat_id"]]
-            targets.append((
-                cursor["chat_id"], PeerSpec.from_dict(chat["peer"]), through,
-            ))
-            expected[cursor["chat_id"]] = (pending, through)
+                # Вне обычного прохода (активация) не поднимать старые темы.
+                # Ручная пометка ограничена квитанцией, утренняя — свежим top.
+                through = min(through, (check_topics or {}).get(chat_id, 0))
+                if peer.kind != "channel" or through <= self._topics_confirmed.get(chat_id, 0):
+                    continue
+                topics_only.add(chat_id)
+            targets.append((chat_id, peer, through))
+            expected[chat_id] = (pending, through)
         if targets:
             await self._assert_active(
                 revoked, source_id, chat_ids,
                 self._generated_at(gate, gate_received_mono),
             )
-            succeeded, failed = await self._bounded_external(
-                gateway.acknowledge_reads(session, targets),
+            succeeded, failed, incomplete = await self._bounded_external(
+                gateway.acknowledge_reads(session, targets, topics_only=topics_only),
                 TELEGRAM_FETCH_TIMEOUT_S,
             )
             expected_ids = set(expected)
             if (not isinstance(succeeded, list) or not isinstance(failed, list)
+                    or not isinstance(incomplete, list)
                     or len(succeeded) != len(set(succeeded))
                     or len(failed) != len(set(failed))
+                    or len(incomplete) != len(set(incomplete))
+                    or not set(incomplete) <= set(succeeded)
                     or set(succeeded).intersection(failed)
                     or set(succeeded).union(failed) != expected_ids):
                 raise RuntimeError("Telegram read acknowledgement result is invalid")
@@ -2202,8 +2216,13 @@ class Collector:
                         raise RuntimeError("read acknowledgement target changed")
                     latest_row["read_acked_through_message_id"] = max(
                         latest_row["read_acked_through_message_id"], through)
-                atomic_write_json(self.paths.watch_state, latest)
+                if set(succeeded) - topics_only:
+                    atomic_write_json(self.paths.watch_state, latest)
+                for chat_id in set(succeeded) - set(incomplete):
+                    self._topics_confirmed[chat_id] = max(
+                        self._topics_confirmed.get(chat_id, 0), expected[chat_id][1])
                 state = latest
+            failed = failed + incomplete
         else:
             failed = []
         if (state["phase"] == "baseline_read_pending"
@@ -2481,8 +2500,8 @@ class Collector:
         Вершина чата берётся точным GetPeerDialogs без листинга диалогов и
         без чтения текста; курсор под state_lock только растёт
         (`max(текущий, top)`), назад не двигается. Дальше работает общий
-        `_retry_read_acks`: если вершины уже равны подтверждённому, запроса
-        на пометку нет вовсе.
+        `_retry_read_acks`: подтверждённую группу не помечаем повторно,
+        но проверяем её темы, если их результат ещё неизвестен.
 
         Чат, принятый расширением и ещё ждущий extension baseline, не
         трогается: его курсор обязан начаться с baseline, а пометка раньше
@@ -2547,7 +2566,7 @@ class Collector:
                 atomic_write_json(self.paths.watch_state, state)
         state, read_failures = await self._retry_read_acks(
             state, gateway, session, chats, revoked, source_id, chat_ids,
-            gate, gate_received_mono, limits=limits,
+            gate, gate_received_mono, limits=limits, check_topics=tops,
         )
         unconfirmed = set(top_failures) | set(read_failures) | awaiting
         if limits is not None:
@@ -3397,6 +3416,7 @@ class Collector:
                     watch, gate,
                     self._read_pending(self.paths.monitor_pending, "monitor"))
                 service = self._monitor_service_needed(watch, gate)
+                activating = watch["phase"] != "active"
                 if manual and service:
                     raise ReceiverChainError("finish activation before manual issue")
                 if not service and not self._morning_pass_needed(
@@ -3442,10 +3462,23 @@ class Collector:
                     return self._write_status(
                         last_run_at=self.clock().isoformat(),
                         last_result="baseline_read_pending", last_error_type=None,
+                        read_ack_result="read_ack_partial", read_ack_error_type=None,
                         failed_chat_count=failed_chat_count,
                     )
                 if not self._morning_pass_needed(gate, source_id, chat_ids):
                     self._note_telegram_contact(contact)
+                    baseline_result = {}
+                    if activating:
+                        # Активация могла занять несколько тиков. Проверяем
+                        # весь набор, включая темы успешно записанных групп.
+                        failed_chat_count = sum(
+                            row["read_acked_through_message_id"]
+                            > self._topics_confirmed.get(row["chat_id"], 0)
+                            for row, chat in zip(watch["chats"], settings["chats"])
+                            if PeerSpec.from_dict(chat["peer"]).kind == "channel")
+                        baseline_result = dict(
+                            read_ack_result="read_ack_partial" if failed_chat_count else "read_acked",
+                            read_ack_error_type=None)
                     return self._write_status(
                         last_run_at=self.clock().isoformat(),
                         last_result="monitor_service_done",
@@ -3453,6 +3486,7 @@ class Collector:
                         pending_digest_upload=self.paths.pending.exists(),
                         pending_monitor_upload=self.paths.monitor_pending.exists(),
                         failed_chat_count=failed_chat_count,
+                        **baseline_result,
                     )
                 changes = await self._run_morning_pass(
                     gate, gate_received_mono, transport, gateway, settings,
@@ -3460,8 +3494,9 @@ class Collector:
                 )
                 if not manual:
                     self._note_telegram_contact(contact)
-                changes["failed_chat_count"] = max(
-                    failed_chat_count, changes["failed_chat_count"])
+                if not activating or not changes.get("read_ack_result"):
+                    changes["failed_chat_count"] = max(
+                        failed_chat_count, changes["failed_chat_count"])
                 changes["last_error_type"] = (
                     changes["last_error_type"] or service_error_type)
                 return self._write_status(

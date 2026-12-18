@@ -1,9 +1,9 @@
 manifestVersion: 1
 id: sunny-personal-digest
-disabled: false
+disabled: true
 category: automation
 name: Sunny Personal Chats
-version: "0.3.5"
+version: "0.3.6"
 tagline: One daily digest and morning read receipts for selected chats
 description: >-
   Resolves message links for only the explicitly selected Telegram groups.
@@ -27,9 +27,9 @@ description: >-
   only after a public multi-architecture GHCR image has been published, verified,
   and pinned by immutable digest.
 releaseNotes: >-
-  Large digests can now use up to eight batches. When messages remain,
-  the next issue continues from the same time window for those groups.
-  A short note at the end tells you when more is coming.
+  Sunny now checks all pages of forum topics and verifies read receipts
+  for individual topics. If some remain unread, Sunny reports partial
+  completion and retries within the existing limits. Mention badges stay in place.
   Installation remains disabled pending Linux, HTTPS, owner-passkey and
   immutable multi-architecture release acceptance.
   The collector wire protocol remains 0.2.1.

@@ -564,10 +564,17 @@ The morning window, vault and collector wire `0.2.1` stay the same.
 
 Version `0.3.3` added owner-bound locked session recovery and on-demand issues.
 Version `0.3.4` added QR login to that recovery flow.
-The disabled `0.3.5` candidate raises the batch limit from four to eight. A
+Version `0.3.5` raised the batch limit from four to eight. A
 partial issue ends with a short continuation note. Only unfinished chats retain
 their lower time bounds across restarts and retries. The bounds stay local to
 the guardian. The collector wire remains `0.2.1`.
+
+The disabled `0.3.6` candidate follows paginated forum topics and verifies
+read positions after marking individual topics. An unconfirmed topic keeps the
+read pass partial even when Telegram acknowledged the group. After a restart
+the next authorized read pass rechecks topics without replaying a successful
+group receipt. Manual runs still require opt-in and stop at the accepted
+issue boundaries. Mention badges, the morning window and the vault are unchanged.
 
 Never overwrite a version tag, use a mutable tag without its digest, or enable the
 app before both the repository and image are available through the explicitly approved

@@ -75,7 +75,7 @@ def native_guard(context):
     from sunny_digest.version import APP_VERSION, COLLECTOR_VERSION
     files = frozen_context(context)
     if (Path(sunny_digest.__file__).resolve().parent != Path("/app/src/sunny_digest")
-            or (APP_VERSION, COLLECTOR_VERSION) != ("0.3.5", "0.2.1")):
+            or (APP_VERSION, COLLECTOR_VERSION) != ("0.3.6", "0.2.1")):
         raise RuntimeError("production package/version differs")
     expected = {name[4:]: digest for name, digest in files.items() if name.startswith("src/")}
     actual = {str(p.relative_to("/app/src")): hashlib.sha256(p.read_bytes()).hexdigest()

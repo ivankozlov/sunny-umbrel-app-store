@@ -126,6 +126,12 @@ re-resolve follows from those: its authorization probe runs only after three tic
 which Telegram did not answer, at most once per 30 minutes. Explicit UI actions (setup,
 a new chat link, VPN replacement, confirmed session recovery, logout on reset) contact Telegram on their own.
 
+During authorized read passes, forum topic listing and verification use only
+pagination and read-state metadata. Telegram also returns recent messages.
+Only their IDs and dates are used for page offsets. No message content is read
+by this step and no topic records are stored. A topic failure cannot widen
+the permitted range or start an extra background scan.
+
 ### On-demand issues
 
 Only a fresh passkey assertion authorizes a manual run and its optional read

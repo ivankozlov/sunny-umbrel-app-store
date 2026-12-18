@@ -6,6 +6,9 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from telethon.errors import ChannelForumMissingError
+from telethon.tl.types import ForumTopic, ForumTopicDeleted
+
 import sunny_digest.telegram_gateway as gateway_module
 from sunny_digest.models import DigestChat, PeerSpec, SelectedMessage
 from sunny_digest.prompting import prompt_size, render_digest_prompt
@@ -80,6 +83,8 @@ class FakeClient:
 
     async def __call__(self, request):
         self.raw_calls.append(request)
+        if type(request).__name__ == "GetForumTopicsRequest":
+            raise ChannelForumMissingError(request)
         return SimpleNamespace(dialogs=self.peer_dialogs)
 
     async def send_read_acknowledge(self, peer, **kwargs):
@@ -842,10 +847,10 @@ class TelegramMonitorTests(unittest.IsolatedAsyncioTestCase):
         gateway = GatewayUnderTest(client)
         await gateway.acknowledge_read(
             "session", PeerSpec("channel", 100123, 998877), 42)
-        succeeded, failed = await gateway.acknowledge_reads("session", [
+        succeeded, failed, incomplete = await gateway.acknowledge_reads("session", [
             (-321, PeerSpec("chat", 321, None), 7),
         ])
-        self.assertEqual((succeeded, failed), ([-321], []))
+        self.assertEqual((succeeded, failed, incomplete), ([-321], [], []))
         self.assertEqual(client.read_ack_calls, [
             ("exact-input-peer", {"max_id": 42, "clear_mentions": False}),
             ("exact-legacy-peer", {"max_id": 7, "clear_mentions": False}),
@@ -876,7 +881,7 @@ class TelegramMonitorTests(unittest.IsolatedAsyncioTestCase):
         acknowledgements = [
             (chat_id, peer, tops[chat_id]) for chat_id, peer in selected
         ]
-        succeeded, failed = await gateway.acknowledge_reads(
+        succeeded, failed, incomplete = await gateway.acknowledge_reads(
             "session", acknowledgements)
         self.assertEqual(succeeded, [row[0] for row in selected])
         self.assertEqual(failed, [])
@@ -902,7 +907,7 @@ class TestBugPeerTimeoutIsolation20260814(unittest.IsolatedAsyncioTestCase):
         client = IsolatingClient([], upper_id=None)
         with patch(
                 "sunny_digest.telegram_gateway.PEER_OPERATION_TIMEOUT_S", 0.01):
-            succeeded, failed = await MultiGateway(client).acknowledge_reads(
+            succeeded, failed, incomplete = await MultiGateway(client).acknowledge_reads(
                 "session", [
                     (-2, PeerSpec("chat", 2, None), 20),
                     (-1, PeerSpec("chat", 1, None), 10),
@@ -965,7 +970,7 @@ class TestBugPeerTimeoutIsolation20260814(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(client.hung_started.wait(), timeout=1)
                 self.assertEqual(client.max_active, 4)
                 await asyncio.wait_for(client.healthy_tail_done.wait(), timeout=1)
-                succeeded, failed = await asyncio.wait_for(operation, timeout=1)
+                succeeded, failed, incomplete = await asyncio.wait_for(operation, timeout=1)
             finally:
                 if not operation.done():
                     operation.cancel()
@@ -1148,17 +1153,14 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class FakeForumTopic:
-    """Минимальный ForumTopic: код читает только id и unread_count."""
-
-    def __init__(self, topic_id, unread_count):
+class FakeForumTopic(ForumTopic):
+    def __init__(self, topic_id, unread_count, *, top=4242, read=0):
         self.id = topic_id
         self.unread_count = unread_count
-
-
-class FakeDeletedTopic:
-    def __init__(self, topic_id):
-        self.id = topic_id
+        self.top_message = top
+        self.read_inbox_max_id = read
+        self.date = CUTOFF - timedelta(days=1)
+        self.short = False
 
 
 class ForumClient(FakeClient):
@@ -1168,36 +1170,44 @@ class ForumClient(FakeClient):
         self.list_error = list_error
         self.read_error_on = read_error_on
         self.topic_reads = []
-        self.topic_list_calls = 0
+        self.pages = []
+        self.checks = []
+        self.page_size = 100
+        self.by_creation = False
+        self.stuck = set()
+        self.refused = set()
+        self.missing = set()
 
     async def __call__(self, request):
         name = type(request).__name__
         if name == "GetForumTopicsRequest":
-            self.topic_list_calls += 1
+            self.pages.append((request.offset_topic, request.offset_id, request.offset_date))
             if self.list_error is not None:
                 raise self.list_error
-            return SimpleNamespace(topics=self.topics)
+            start = next((i + 1 for i, t in enumerate(self.topics)
+                          if t.id == request.offset_topic), 0)
+            rows = self.topics[start:start + min(request.limit, self.page_size)]
+            return SimpleNamespace(
+                count=len(self.topics), topics=rows, order_by_create_date=self.by_creation,
+                messages=[SimpleNamespace(id=t.top_message, date=CUTOFF)
+                          for t in rows if isinstance(t, ForumTopic)])
+        if name == "GetForumTopicsByIDRequest":
+            self.checks.append(request.topics)
+            return SimpleNamespace(topics=[t for t in self.topics
+                                           if t.id in request.topics and t.id not in self.missing])
         if name == "ReadDiscussionRequest":
             if request.msg_id == self.read_error_on:
                 raise RuntimeError("topic read failed")
             self.topic_reads.append((request.peer, request.msg_id, request.read_max_id))
+            if request.msg_id in self.refused:
+                return False
+            if request.msg_id not in self.stuck:
+                topic = next(t for t in self.topics if t.id == request.msg_id)
+                topic.read_inbox_max_id = request.read_max_id
+                if request.read_max_id >= topic.top_message:
+                    topic.unread_count = 0
             return True
         return await super().__call__(request)
-
-
-class ForumGateway(GatewayUnderTest):
-    """Подменяет только импорт форумных типов: остальной путь продакшновый."""
-
-    def _forum_modules(self):
-        class GetForumTopicsRequest:
-            def __init__(self, **kwargs):
-                self.__dict__.update(kwargs)
-
-        class ReadDiscussionRequest:
-            def __init__(self, **kwargs):
-                self.__dict__.update(kwargs)
-
-        return GetForumTopicsRequest, ReadDiscussionRequest, FakeForumTopic
 
 
 class TestBugForumTopicsStayUnread20260820(unittest.IsolatedAsyncioTestCase):
@@ -1216,14 +1226,14 @@ class TestBugForumTopicsStayUnread20260820(unittest.IsolatedAsyncioTestCase):
             FakeForumTopic(1, unread_count=5),      # General
             FakeForumTopic(77, unread_count=1),
             FakeForumTopic(88, unread_count=0),     # читать нечего
-            FakeDeletedTopic(99),                   # ForumTopicDeleted
+            ForumTopicDeleted(99),                   # ForumTopicDeleted
         ])
-        gateway = ForumGateway(client)
+        gateway = GatewayUnderTest(client)
 
-        succeeded, failed = await gateway.acknowledge_reads(
+        succeeded, failed, incomplete = await gateway.acknowledge_reads(
             "session", [(CHAT_ID, self.PEER, 4242)])
 
-        self.assertEqual((succeeded, failed), ([CHAT_ID], []))
+        self.assertEqual((succeeded, failed, incomplete), ([CHAT_ID], [], []))
         # Пометка peer осталась на месте, топики добавились сверх неё.
         self.assertEqual(len(client.read_ack_calls), 1)
         self.assertEqual(client.topic_reads, [
@@ -1233,13 +1243,13 @@ class TestBugForumTopicsStayUnread20260820(unittest.IsolatedAsyncioTestCase):
 
     async def test_ordinary_supergroup_is_not_broken_by_the_forum_probe(self):
         """Не форум отвечает CHANNEL_FORUM_MISSING — это штатный ответ."""
-        client = ForumClient([], list_error=RuntimeError("CHANNEL_FORUM_MISSING"))
-        gateway = ForumGateway(client)
+        client = ForumClient([], list_error=ChannelForumMissingError(request=None))
+        gateway = GatewayUnderTest(client)
 
-        succeeded, failed = await gateway.acknowledge_reads(
+        succeeded, failed, incomplete = await gateway.acknowledge_reads(
             "session", [(CHAT_ID, self.PEER, 100)])
 
-        self.assertEqual((succeeded, failed), ([CHAT_ID], []))
+        self.assertEqual((succeeded, failed, incomplete), ([CHAT_ID], [], []))
         self.assertEqual(client.topic_reads, [])
         self.assertEqual(len(client.read_ack_calls), 1)
 
@@ -1250,12 +1260,12 @@ class TestBugForumTopicsStayUnread20260820(unittest.IsolatedAsyncioTestCase):
             FakeForumTopic(1, unread_count=2),
             FakeForumTopic(55, unread_count=2),
         ], read_error_on=1)
-        gateway = ForumGateway(client)
+        gateway = GatewayUnderTest(client)
 
-        succeeded, failed = await gateway.acknowledge_reads(
+        succeeded, failed, incomplete = await gateway.acknowledge_reads(
             "session", [(CHAT_ID, self.PEER, 7)])
 
-        self.assertEqual((succeeded, failed), ([CHAT_ID], []))
+        self.assertEqual((succeeded, failed, incomplete), ([CHAT_ID], [], [CHAT_ID]))
         self.assertEqual(len(client.read_ack_calls), 1)
 
     async def test_one_failing_topic_does_not_skip_the_rest(self):
@@ -1266,9 +1276,9 @@ class TestBugForumTopicsStayUnread20260820(unittest.IsolatedAsyncioTestCase):
             FakeForumTopic(55, unread_count=2),
             FakeForumTopic(77, unread_count=2),
         ], read_error_on=55)
-        gateway = ForumGateway(client)
+        gateway = GatewayUnderTest(client)
 
-        await gateway.acknowledge_reads("session", [(CHAT_ID, self.PEER, 9)])
+        await gateway.acknowledge_reads("session", [(CHAT_ID, self.PEER, 90)])
 
         self.assertEqual([row[1] for row in client.topic_reads], [1, 77])
 
@@ -1276,40 +1286,100 @@ class TestBugForumTopicsStayUnread20260820(unittest.IsolatedAsyncioTestCase):
         """Два независимых таймаута удваивали бюджет чата, и шестнадцать
         чатов переставали укладываться в агрегатный лимит вызывающего."""
         client = ForumClient([FakeForumTopic(1, unread_count=1)])
-        gateway = ForumGateway(client)
+        gateway = GatewayUnderTest(client)
         ticks = iter([1000.0, 1000.0 + gateway_module.PEER_OPERATION_TIMEOUT_S])
         gateway.monotonic = lambda: next(ticks)
 
-        succeeded, failed = await gateway.acknowledge_reads(
+        succeeded, failed, incomplete = await gateway.acknowledge_reads(
             "session", [(CHAT_ID, self.PEER, 9)])
 
         # Бюджет исчерпан пометкой peer — топики в этот тик не трогаем, но
         # сам чат подтверждён, и остаток закроется следующим тиком.
-        self.assertEqual((succeeded, failed), ([CHAT_ID], []))
+        self.assertEqual((succeeded, failed, incomplete), ([CHAT_ID], [], [CHAT_ID]))
         self.assertEqual(client.topic_reads, [])
 
-    async def test_topic_count_is_bounded(self):
-        client = ForumClient([
-            FakeForumTopic(index, unread_count=1)
-            for index in range(1, gateway_module.MAX_FORUM_TOPICS + 50)
-        ])
-        gateway = ForumGateway(client)
+    async def test_short_pages_use_the_correct_date_and_verify_each_topic(self):
+        for creation in (True, False):
+            with self.subTest(creation=creation):
+                client = ForumClient([FakeForumTopic(n, 1, top=100 + n) for n in (1, 7)])
+                client.page_size = 1
+                client.by_creation = creation
+                result = await GatewayUnderTest(client).acknowledge_reads(
+                    "session", [(CHAT_ID, self.PEER, 110)])
+                self.assertEqual(result, ([CHAT_ID], [], []))
+                self.assertEqual(client.pages, [(0, 0, None), (
+                    1, 101, client.topics[0].date if creation else CUTOFF)])
+                self.assertEqual([r[1] for r in client.topic_reads], [1, 7])
+                self.assertEqual(client.checks, [[1], [7]])
 
-        await gateway.acknowledge_reads("session", [(CHAT_ID, self.PEER, 9)])
+    async def test_large_forum_includes_the_last_page(self):
+        client = ForumClient([FakeForumTopic(i, 1) for i in range(1, 150)])
+        result = await GatewayUnderTest(client).acknowledge_reads(
+            "session", [(CHAT_ID, self.PEER, 5000)])
+        self.assertEqual(result, ([CHAT_ID], [], []))
+        self.assertEqual([r[1] for r in client.topic_reads], list(range(1, 150)))
+        self.assertEqual([len(batch) for batch in client.checks], [100, 49])
 
-        self.assertEqual(
-            len(client.topic_reads), gateway_module.MAX_FORUM_TOPICS)
+    async def test_partial_on_stale_refused_missing_and_list_failure(self):
+        for mode in ("stuck", "refused", "missing", "timeout", "wrong_error"):
+            with self.subTest(mode=mode):
+                client = ForumClient([FakeForumTopic(1, 1), FakeForumTopic(7, 1)])
+                if mode == "timeout":
+                    client.list_error = TimeoutError()
+                elif mode == "wrong_error":
+                    client.list_error = RuntimeError("CHANNEL_FORUM_MISSING")
+                else:
+                    getattr(client, mode).add(1)
+                result = await GatewayUnderTest(client).acknowledge_reads(
+                    "session", [(CHAT_ID, self.PEER, 40)])
+                self.assertEqual(result, ([CHAT_ID], [], [CHAT_ID]))
+                self.assertEqual(len(client.read_ack_calls), 1)
+                if mode == "stuck":
+                    self.assertEqual([r[1] for r in client.topic_reads], [1, 7, 1])
+                    self.assertEqual(client.checks, [[1, 7], [1]])
+
+    async def test_no_read_beyond_manual_limit_or_of_already_covered_topics(self):
+        client = ForumClient([FakeForumTopic(1, 1, read=38),
+                              FakeForumTopic(6, 2, read=40), FakeForumTopic(43, 3)])
+        result = await GatewayUnderTest(client).acknowledge_reads(
+            "session", [(CHAT_ID, self.PEER, 40)], topics_only={CHAT_ID})
+        self.assertEqual(result, ([CHAT_ID], [], []))
+        self.assertEqual(client.read_ack_calls, [])
+        self.assertEqual(client.topic_reads, [("exact-input-peer", 1, 40)])
+        self.assertEqual(client.checks, [[1]])
+
+    async def test_false_peer_ack_does_not_touch_topics(self):
+        client = ForumClient([FakeForumTopic(1, 1)])
+        client.send_read_acknowledge = AsyncMock(return_value=False)
+        result = await GatewayUnderTest(client).acknowledge_reads(
+            "session", [(CHAT_ID, self.PEER, 40)])
+        self.assertEqual(result, ([], [CHAT_ID], []))
+        self.assertEqual(client.pages, [])
+
+    async def test_repeated_page_cannot_report_success_or_loop(self):
+        class Repeated(ForumClient):
+            async def __call__(self, request):
+                if hasattr(request, "offset_topic"):
+                    request.offset_topic = 0
+                return await super().__call__(request)
+
+        client = Repeated([FakeForumTopic(1, 0), FakeForumTopic(7, 1)])
+        client.page_size = 1
+        result = await GatewayUnderTest(client).acknowledge_reads(
+            "session", [(CHAT_ID, self.PEER, 50)])
+        self.assertEqual(result, ([CHAT_ID], [], [CHAT_ID]))
+        self.assertEqual(len(client.pages), 2)
 
     async def test_legacy_group_never_asks_about_topics(self):
         """У basic group топиков не бывает — лишний запрос был бы и мусором,
         и расширением набора вызовов к Telegram без причины."""
         client = ForumClient([FakeForumTopic(1, unread_count=3)])
-        gateway = ForumGateway(client)
+        gateway = GatewayUnderTest(client)
 
         await gateway.acknowledge_reads(
             "session", [(-321, PeerSpec("chat", 321, None), 5)])
 
-        self.assertEqual(client.topic_list_calls, 0)
+        self.assertEqual(client.pages, [])
         self.assertEqual(client.topic_reads, [])
 
 

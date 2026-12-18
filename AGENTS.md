@@ -327,15 +327,19 @@ content, receiver keys, or rendered runtime configuration.
   owner learns about nowhere else. A forum needs a
   second step: `channels.readHistory` — what `send_read_acknowledge` sends — has
   no topic field at all, so it clears the group badge while every topic keeps
-  its own unread count burning. Topics are therefore enumerated
-  (`messages.getForumTopics`, bounded by `MAX_FORUM_TOPICS`) and closed one by
-  one with `messages.readDiscussion`, exactly as official clients do. The
-  enumeration also returns the topics' latest messages: only `id` and
-  `unread_count` may be read from it, never the text — the same rule that
-  governs dialog enumeration during setup. A non-forum answers
-  `CHANNEL_FORUM_MISSING`, which is an ordinary answer rather than a failure,
-  and a topic that fails to close must not undo the peer acknowledgement:
-  otherwise one unreachable topic would make the group re-read forever.
+  its own unread count burning. Page through `messages.getForumTopics` using
+  the total and unique topic IDs. Telegram may return a short page in the
+  middle. Acknowledge unread topics with `messages.readDiscussion` and verify
+  by ID with `messages.getForumTopicsByID`. Only routing, pagination and
+  read-state metadata are allowed (IDs, dates, ordering, count, deletion,
+  completeness, unread count and inbox read position). Inspect only ID and
+  date on the attached messages. Never inspect text or persist topic data.
+  Only a typed `CHANNEL_FORUM_MISSING` on the first page means non-forum.
+  Failure or incomplete coverage must keep the group acknowledgement but
+  report partial progress. Cache verified bounds only in memory. An equal
+  group cursor alone cannot prove topic coverage after an upgrade or restart.
+  Retry only inside authorized read passes, within the existing peer deadline
+  and manual receipt boundary. Never schedule a background topic scan.
 - The model returns structure, never a rendered message: chats, topics with
   summaries, and a separate list of links, each pointing at sources by the
   per-run ordinal `n` printed in the prompt rows. The killable worker returns

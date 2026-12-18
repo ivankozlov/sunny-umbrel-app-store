@@ -142,6 +142,20 @@ class TestBugManualIssue20261218(unittest.IsolatedAsyncioTestCase):
         state["chats"][0]["read_acked_through_message_id"] = 101
         self.assertEqual(json.loads(self.paths.watch_state.read_bytes()), state)
 
+    async def test_topic_failure_keeps_receipt_and_does_not_authorize_an_empty_retry(self):
+        self.gateway.topic_failures = [self.a]
+        self.gateway.fetches[self.b] = fx.FetchResult(202, [])
+        result = await self.run_manual(True)
+        self.assertEqual(result["last_result"], "uploaded_digest")
+        self.assertEqual(result["read_ack_result"], "read_ack_partial")
+        self.assertEqual(result["failed_chat_count"], 1)
+        self.assertEqual(self.gateway.topic_batches, [[(self.a, 101)]])
+        self.messages(101, 202, empty=True)
+        self.assertEqual((await self.run_manual(True))["last_result"], "manual_empty")
+        self.assertEqual(len(self.gateway.topic_batches), 1)
+        self.assertEqual(self.gateway.peer_tops_calls, 0)
+        self.assertEqual(len(self.transport.digest_uploads), 1)
+
     async def test_unaccepted_pending_reuses_identical_bytes_on_explicit_retry(self):
         with patch.object(self.transport, "upload_digest", side_effect=TimeoutError):
             self.assertEqual((await self.run_manual(True))["last_result"], "error")

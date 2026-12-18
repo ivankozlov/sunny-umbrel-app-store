@@ -41,10 +41,9 @@ _MEDIA_TIMESTAMP = re.compile(
 _BASE64URL = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
 PEER_OPERATION_TIMEOUT_S = 30.0
 PEER_OPERATION_CONCURRENCY = 4
-# Потолок топиков за один проход. Форум с сотнями топиков не должен
-# растягивать peer-unit: непрочитанное в остальных закроется на
-# следующих тиках, а дедлайн важнее полноты одного прохода.
+# Страница и независимый предел обхода на случай зацикленного ответа.
 MAX_FORUM_TOPICS = 100
+MAX_FORUM_PAGES = 32
 UNKNOWN_SENDER = "Неизвестный отправитель"
 
 
@@ -393,19 +392,6 @@ class TelethonGateway:
             system_version="umbrelOS",
             app_version=APP_VERSION,
         )
-
-    def _forum_modules(self):
-        """Форумные вызовы живут в `messages`, а НЕ в `channels`.
-
-        В layer 227 их перенесли, и почти все примеры в сети ссылаются на
-        `channels.GetForumTopicsRequest`, которого в Telethon 1.44 нет вовсе —
-        такой импорт падает на ровном месте."""
-        from telethon.tl.functions.messages import (
-            GetForumTopicsRequest,
-            ReadDiscussionRequest,
-        )
-        from telethon.tl.types import ForumTopic
-        return GetForumTopicsRequest, ReadDiscussionRequest, ForumTopic
 
     def _peer_dialog_modules(self):
         from telethon.tl.functions.messages import GetPeerDialogsRequest
@@ -805,65 +791,112 @@ class TelethonGateway:
 
     async def acknowledge_read(self, session_text: str, peer: PeerSpec,
                                through_message_id: int) -> None:
-        succeeded, failed = await self.acknowledge_reads(
+        succeeded, failed, incomplete = await self.acknowledge_reads(
             session_text, [(peer.telegram_chat_id(), peer, through_message_id)])
-        if failed or succeeded != [peer.telegram_chat_id()]:
+        if failed or incomplete or succeeded != [peer.telegram_chat_id()]:
             raise RuntimeError("Telegram read acknowledgement failed")
 
-    async def _acknowledge_forum_topics(
-            self, client, peer: PeerSpec, through_message_id: int) -> None:
-        """Пометить прочитанными топики форума.
+    @staticmethod
+    def _topic_covered(topic, through: int) -> bool:
+        # После ручного выпуска у темы ещё могут быть непрочитанные сообщения
+        # ЗА разрешённой границей. Такой счётчик гасить нельзя.
+        from telethon.tl.types import ForumTopic, ForumTopicDeleted
+        if isinstance(topic, ForumTopicDeleted) or topic.id > through:
+            return True
+        if not isinstance(topic, ForumTopic) or topic.short:
+            raise ValueError("incomplete forum topic")
+        return (topic.unread_count == 0 or (
+            topic.top_message > through and topic.read_inbox_max_id >= through))
 
-        `send_read_acknowledge` уходит в `channels.readHistory`, у которого нет
-        поля топика: у форума он гасит общий счётчик, а бейджи топиков остаются
-        гореть неделями. Официальные клиенты закрывают топик отдельным
-        `messages.readDiscussion` на каждый — так же делаем и мы.
-
-        Перечисление возвращает и последние сообщения топиков; берём из ответа
-        ТОЛЬКО метаданные (`id`, `unread_count`), тексты не читаем и не храним —
-        то же ограничение, что и у enumeration диалогов при настройке.
-
-        Не форум — `CHANNEL_FORUM_MISSING`, и это штатный ответ, а не сбой."""
-        if peer.kind != "channel":
-            return
-        GetForumTopicsRequest, ReadDiscussionRequest, ForumTopic = (
-            self._forum_modules())
-        input_peer = self._input_peer(peer)
-        try:
-            topics = await client(GetForumTopicsRequest(
-                peer=input_peer, offset_date=None, offset_id=0, offset_topic=0,
-                limit=MAX_FORUM_TOPICS,
-            ))
-        except Exception:
-            # Обычная супергруппа отвечает CHANNEL_FORUM_MISSING; отличать её от
-            # сетевого сбоя здесь нечем и незачем — пометка peer уже прошла.
-            return
-        rows = getattr(topics, "topics", None) or []
-        for row in rows[:MAX_FORUM_TOPICS]:
-            # ForumTopicDeleted несёт только id — у него нет ни unread_count,
-            # ни чего-либо ещё, и read по нему бессмыслен.
-            if not isinstance(row, ForumTopic):
-                continue
-            if int(getattr(row, "unread_count", 0) or 0) <= 0:
-                continue
-            topic_id = int(row.id)
+    async def _read_topic_batch(self, client, input_peer, ids: List[int],
+                                through: int) -> bool:
+        from telethon.tl.functions.messages import (
+            GetForumTopicsByIDRequest, ReadDiscussionRequest,
+        )
+        # Ответ RPC (даже True) не заменяет проверку. После таймаута Telegram
+        # мог применить запрос. Повторяем один раз только оставшиеся темы.
+        for _ in range(2):
+            for topic_id in ids:
+                try:
+                    await client(ReadDiscussionRequest(
+                        peer=input_peer, msg_id=topic_id, read_max_id=through))
+                except Exception:
+                    # Отказ одной темы не должен помешать остальным.
+                    continue
             try:
-                await client(ReadDiscussionRequest(
-                    peer=input_peer, msg_id=topic_id,
-                    read_max_id=through_message_id,
-                ))
+                result = await client(GetForumTopicsByIDRequest(
+                    peer=input_peer, topics=ids))
+                rows = {row.id: row for row in result.topics}
+                if len(rows) != len(result.topics) or set(rows) != set(ids):
+                    return False
+                ids = [i for i in ids if not self._topic_covered(rows[i], through)]
             except Exception:
-                # Каждый топик отвечает за себя: закрытый или удалённый даёт
-                # MSG_ID_INVALID, и обрывать на нём весь обход значило бы
-                # оставить все последующие топики непрочитанными навсегда.
-                continue
+                return False
+            if not ids:
+                return True
+        return False
+
+    async def _acknowledge_forum_topics(
+            self, client, peer: PeerSpec, through_message_id: int) -> bool:
+        """Обойти страницы и подтвердить темы в пределах одного дедлайна."""
+        # В layer 227 запросы перенесены из channels в messages.
+        from telethon.errors import ChannelForumMissingError
+        from telethon.tl.functions.messages import GetForumTopicsRequest
+        from telethon.tl.types import ForumTopic
+
+        input_peer = self._input_peer(peer)
+        offset_date, offset_id, offset_topic = None, 0, 0
+        seen: set[int] = set()
+        complete = True
+        total = 0
+        for _ in range(MAX_FORUM_PAGES):
+            try:
+                page = await client(GetForumTopicsRequest(
+                    peer=input_peer, offset_date=offset_date, offset_id=offset_id,
+                    offset_topic=offset_topic, limit=MAX_FORUM_TOPICS))
+            except ChannelForumMissingError:
+                return not seen  # Обычная супергруппа на первом запросе.
+            if (type(page.count) is not int or page.count < 0
+                    or len(page.topics) > MAX_FORUM_TOPICS):
+                return False
+            total = max(total, page.count)
+            before = len(seen)
+            unread = []
+            for row in page.topics:
+                if type(row.id) is not int or row.id <= 0:
+                    return False
+                if row.id in seen:
+                    continue
+                seen.add(row.id)
+                if not self._topic_covered(row, through_message_id):
+                    unread.append(row.id)
+            if unread and not await self._read_topic_batch(
+                    client, input_peer, unread, through_message_id):
+                complete = False
+            # Telegram вправе отдать меньше limit на любой странице.
+            if len(seen) >= total:
+                return complete
+            if len(seen) == before:
+                return False
+            last = page.topics[-1]
+            if not isinstance(last, ForumTopic) or last.top_message <= 0:
+                return False
+            offset_topic, offset_id = last.id, last.top_message
+            # Из вложенных сообщений нужны только номер и дата для пагинации.
+            offset_date = last.date if page.order_by_create_date else next(
+                (m.date for m in page.messages if m.id == offset_id), None)
+            if offset_date is None:
+                return False
+        return False
 
     async def acknowledge_reads(
             self, session_text: str,
             acknowledgements: Sequence[Tuple[int, PeerSpec, int]],
-    ) -> Tuple[List[int], List[int]]:
+            *, topics_only: set[int] | frozenset[int] = frozenset(),
+    ) -> Tuple[List[int], List[int], List[int]]:
+        """Подтверждённые группы, отказы групп и неподтверждённые темы первых."""
         if not acknowledgements:
-            return [], []
+            return [], [], []
         for chat_id, peer, through_message_id in acknowledgements:
             if chat_id != peer.telegram_chat_id():
                 raise ValueError("read acknowledgement chat_id does not match peer")
@@ -872,6 +905,7 @@ class TelethonGateway:
         client = self._client(session_text)
         succeeded: List[int] = []
         failed: List[int] = []
+        incomplete: List[int] = []
         try:
             await client.connect()
             if not await client.is_user_authorized():
@@ -880,52 +914,47 @@ class TelethonGateway:
 
             async def acknowledge_one(
                     chat_id: int, peer: PeerSpec, through_message_id: int,
-            ) -> Tuple[int, bool]:
+            ) -> Tuple[int, bool, bool]:
                 async with semaphore:
-                    # ОДИН дедлайн на весь peer-unit, а не по одному на шаг:
-                    # два независимых таймаута удваивали бюджет чата, и
-                    # шестнадцать чатов переставали укладываться в агрегатный
-                    # лимит вызывающего.
+                    # Один дедлайн на группу, все страницы и проверку результата.
                     deadline = self.monotonic() + PEER_OPERATION_TIMEOUT_S
+                    if chat_id not in topics_only:
+                        try:
+                            # Упоминания больше не доставляются в Sunny. Оставить
+                            # «@» до открытия чата владельцем, включая baseline.
+                            accepted = await asyncio.wait_for(
+                                client.send_read_acknowledge(
+                                    self._input_peer(peer), max_id=through_message_id,
+                                    clear_mentions=False,
+                                ),
+                                timeout=PEER_OPERATION_TIMEOUT_S,
+                            )
+                            if not accepted:
+                                return chat_id, False, False
+                        except Exception:
+                            return chat_id, False, False
+                    if peer.kind != "channel":
+                        return chat_id, True, True
+                    remaining = deadline - self.monotonic()
                     try:
-                        # clear_mentions=False — решение Ивана 13.09.2026:
-                        # упоминания больше не доставляются в Sunny, поэтому
-                        # «@» в группе остаётся гореть, пока он сам не откроет
-                        # чат. Снимать его здесь значило бы молча прятать
-                        # упоминание, о котором он больше нигде не узнает.
-                        # Правило одно для всех путей, включая baseline-активацию.
-                        await asyncio.wait_for(
-                            client.send_read_acknowledge(
-                                self._input_peer(peer), max_id=through_message_id,
-                                clear_mentions=False,
-                            ),
-                            timeout=PEER_OPERATION_TIMEOUT_S,
+                        verified = remaining > 0 and await asyncio.wait_for(
+                            self._acknowledge_forum_topics(
+                                client, peer, through_message_id),
+                            timeout=remaining,
                         )
                     except Exception:
-                        return chat_id, False
-                    remaining = deadline - self.monotonic()
-                    if remaining > 0:
-                        try:
-                            # Топики — вторым шагом, в остатке того же бюджета:
-                            # их отказ не отменяет уже состоявшуюся пометку
-                            # peer, иначе один недоступный топик заставил бы
-                            # перечитывать всю группу заново на каждом тике.
-                            await asyncio.wait_for(
-                                self._acknowledge_forum_topics(
-                                    client, peer, through_message_id),
-                                timeout=remaining,
-                            )
-                        except Exception:
-                            pass
-                    return chat_id, True
+                        verified = False
+                    return chat_id, True, verified
 
             tasks = [
                 asyncio.create_task(acknowledge_one(chat_id, peer, through_message_id))
                 for chat_id, peer, through_message_id in acknowledgements
             ]
-            for chat_id, succeeded_one in await _gather_peer_tasks(tasks):
-                (succeeded if succeeded_one else failed).append(chat_id)
-            return succeeded, failed
+            for chat_id, peer_ok, topics_ok in await _gather_peer_tasks(tasks):
+                (succeeded if peer_ok else failed).append(chat_id)
+                if peer_ok and not topics_ok:
+                    incomplete.append(chat_id)
+            return succeeded, failed, incomplete
         finally:
             await _disconnect_client(client)
 
