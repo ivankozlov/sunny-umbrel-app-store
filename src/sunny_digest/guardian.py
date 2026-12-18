@@ -205,7 +205,10 @@ class Guardian:
         return payload
 
     async def begin(self, data):
-        if not isinstance(data, dict) or set(data) != {"operation", "payload"}:
+        if not isinstance(data, dict) or not isinstance(data.get("payload"), dict):
+            raise ValueError("admin begin fields are invalid")
+        qr = data.get("operation") == "telegram_relogin" and data["payload"].get("step") == "qr"
+        if set(data) != ({"operation", "payload", "view_token"} if qr else {"operation", "payload"}):
             raise ValueError("admin begin fields are invalid")
         operation = data["operation"]
         if operation in {"unlock", "migration_resume"} and self.engine is None:
@@ -224,6 +227,11 @@ class Guardian:
             return result
         self._require_unlocked()
         payload = self._normalize(operation, data["payload"])
+        if qr:
+            if not self._view_valid(data["view_token"]):
+                raise AuthorizationError("QR requires an active view")
+            # Only the guardian can add this binding to the signed operation.
+            payload = {**payload, "view_hash": hashlib.sha256(data["view_token"].encode()).hexdigest()}
         return self._auth().begin_operation(operation=operation, normalized_payload=payload,
                                             credential_index=self.vault.snapshot["passkeys"], **self._identity())
 
@@ -426,6 +434,11 @@ class Guardian:
             # Persist the reset intent before cancellation/cleanup can yield or
             # fail. Restart must not reuse a possibly live Telegram session.
             self.engine._write_revocation_warning()
+        qr_view = None
+        if operation == "telegram_relogin" and payload["step"] == "qr":
+            qr_view = bytes.fromhex(payload.pop("view_hash"))
+            if self._views.get(qr_view, 0) <= self.clock():
+                raise AuthorizationError("QR view expired before confirmation")
         await self._end_epoch(keep_relogin=operation == "telegram_relogin")
         if operation == "lock":
             self.vault.close()
@@ -433,7 +446,7 @@ class Guardian:
             self.exit_requested.set()
             return
         if operation == "telegram_relogin":
-            await self.relogin.execute(self, payload)
+            await self.relogin.execute(self, payload, qr_view=qr_view)
         elif operation == "change_passphrase":
             self.vault.change_passphrase(payload["value"])
         elif operation == "passkey_remove":

@@ -379,6 +379,21 @@ class TelethonGateway:
             app_version=APP_VERSION,
         )
 
+    def _qr_client(self):
+        """Fresh session that receives only the QR-login transport notification."""
+        TelegramClient, _, _, StringSession, _, _, _ = self._modules()
+        return TelegramClient(
+            StringSession(""), self.api_id, self.api_hash,
+            # `False` wraps every RPC in InvokeWithoutUpdatesRequest, which
+            # prevents Telegram from sending UpdateLoginToken. `_update_loop`
+            # stays overridden above, so this never becomes a general reader.
+            receive_updates=True,
+            proxy=self.proxy,
+            device_model="Sunny Umbrel",
+            system_version="umbrelOS",
+            app_version=APP_VERSION,
+        )
+
     def _forum_modules(self):
         """Форумные вызовы живут в `messages`, а НЕ в `channels`.
 
@@ -441,6 +456,88 @@ class TelethonGateway:
             return client.session.save()
         finally:
             await client.disconnect()
+
+    async def authorize_qr(self, show, check_lease) -> Tuple[str, bool]:
+        """Authorize one explicit QR attempt without starting Telethon's update loop."""
+        from telethon import functions, types
+        from telethon.errors import SessionPasswordNeededError
+
+        # QR recovery must never attach its short-lived login update reader to
+        # the revoked/old session. The candidate starts with a fresh auth key.
+        client = self._qr_client()
+        shown = False
+        try:
+            await client.connect()
+            check_lease()
+            request = functions.auth.ExportLoginTokenRequest(
+                self.api_id, self.api_hash, [],
+            )
+            token = await client(request)
+            if not isinstance(token, types.auth.LoginToken):
+                raise ValueError("Telegram QR token was not issued")
+
+            # `show` is synchronous: the guardian holds the current candidate
+            # session and publishes the QR before Telegram can receive its scan.
+            show(
+                client.session.save(),
+                "tg://login?token=" + base64.urlsafe_b64encode(token.token).decode("ascii").rstrip("="),
+                token.expires,
+            )
+            shown = True
+
+            while True:
+                expires_in = (token.expires - datetime.now(timezone.utc)).total_seconds()
+                if expires_in <= 0:
+                    raise TimeoutError("Telegram QR code expired")
+                check_lease()
+                try:
+                    update = await asyncio.wait_for(client._updates_queue.get(), expires_in)
+                except asyncio.TimeoutError:
+                    raise TimeoutError("Telegram QR code expired") from None
+                check_lease()
+                if not self._is_login_token_update(update, types):
+                    continue
+
+                # Stop showing or accepting cancellation of a scanned token
+                # before the first redemption operation can yield.
+                show(client.session.save(), None, None)
+                # The notification only tells us to redeem this exact token.
+                # A normal update loop would fetch differences here, which is
+                # forbidden for the short authorization-only client.
+                try:
+                    check_lease()
+                    result = await client(request)
+                    if isinstance(result, types.auth.LoginTokenMigrateTo):
+                        await client._switch_dc(result.dc_id)
+                        show(client.session.save(), None, None)
+                        check_lease()
+                        result = await client(functions.auth.ImportLoginTokenRequest(result.token))
+                    if not isinstance(result, types.auth.LoginTokenSuccess):
+                        raise ValueError("Telegram QR authorization incomplete")
+                    await client._on_login(result.authorization.user)
+                except SessionPasswordNeededError:
+                    return client.session.save(), True
+                return client.session.save(), False
+        finally:
+            try:
+                if shown:
+                    # Clear the QR for every terminal path and hand the guardian the
+                    # newest session, including a migrated or 2FA-pending candidate.
+                    show(client.session.save(), None, None)
+            finally:
+                await _disconnect_client(client)
+
+    @staticmethod
+    def _is_login_token_update(update, types) -> bool:
+        """Accept only the QR-login MTProto notification, never general updates."""
+        login = types.UpdateLoginToken
+        if isinstance(update, login):
+            return True
+        if isinstance(update, types.UpdateShort):
+            return isinstance(update.update, login)
+        if isinstance(update, (types.Updates, types.UpdatesCombined)):
+            return any(isinstance(row, login) for row in update.updates)
+        return False
 
     async def resolve_message_links(
             self, session_text: str, links: Sequence[str]) -> List[DialogCandidate]:

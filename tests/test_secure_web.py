@@ -10,7 +10,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from sunny_digest.secure_web import SecureAppServer, SecureHandler, _content
+from sunny_digest.secure_web import SecureAppServer, SecureHandler, _content, _relogin
 from sunny_digest.web import IPCClient
 
 
@@ -36,6 +36,10 @@ class FakeIPC:
             return {"challenge_id": "challenge", "public_key": {"challenge": "AA", "rpId": "example.test"}}
         if command == "operation_finish":
             return {**status(view=True), "view_token": "a" * 43}
+        if command == "qr_frame":
+            return {"rows": ["0" * 21 for _ in range(21)], "expires_in": 30}
+        if command == "qr_dismiss":
+            return {}
         raise RuntimeError("unexpected IPC request")
 
 
@@ -133,6 +137,57 @@ class SecureWebTests(unittest.TestCase):
         self.assertIn("registration_finish", asset)
         self.assertIn("navigator.credentials.create", asset)
         self.assertNotIn("localStorage", asset)
+
+    def test_qr_relogin_uses_the_existing_view_lease_only_inside_ipc(self):
+        headers, _ = self.csrf_headers()
+        headers["Cookie"] += "; sunny_secure_view=" + "v" * 43
+        begin = {"command": "operation_begin", "data": {
+            "operation": "telegram_relogin", "payload": {
+                "step": "qr", "removed": "yes", "dialogs": "yes", "nonce": "a" * 64,
+            },
+        }}
+        accepted, result = self.request("POST", "/api", headers=headers, body=json.dumps(begin).encode())
+        self.assertEqual(accepted.status, 200)
+        self.assertEqual(json.loads(result)["challenge_id"], "challenge")
+        self.assertEqual(self.ipc.calls[-1], ("operation_begin", {
+            **begin["data"], "view_token": "v" * 43,
+        }))
+        frame = {"command": "qr_frame", "data": {"nonce": "a" * 64}}
+        accepted, result = self.request("POST", "/api", headers=headers, body=json.dumps(frame).encode())
+        self.assertEqual(accepted.status, 200)
+        self.assertEqual(json.loads(result)["expires_in"], 30)
+        self.assertEqual(self.ipc.calls[-1], ("qr_frame", {"nonce": "a" * 64, "view_token": "v" * 43}))
+        accepted, result = self.request("POST", "/api", headers=headers, body=json.dumps({
+            **frame, "command": "qr_dismiss"}).encode())
+        self.assertEqual(accepted.status, 200)
+        self.assertEqual(self.ipc.calls[-1], ("qr_dismiss", {"nonce": "a" * 64, "view_token": "v" * 43}))
+        invalid = {"command": "qr_frame", "data": {"nonce": "A" * 64}}
+        denied, _ = self.request("POST", "/api", headers=headers, body=json.dumps(invalid).encode())
+        self.assertEqual(denied.status, 403)
+
+    def test_qr_relogin_form_keeps_phone_fallback_and_expiry_copy(self):
+        page = _relogin({"relogin_stage": "start", "consent_active": True})
+        self.assertIn('name="step" value="qr"', page)
+        self.assertIn('data-qr-relogin', page)
+        self.assertIn('canvas class="qr-code"', page)
+        self.assertIn("Войти по номеру телефона", page)
+        self.assertEqual(page.count('name="removed"'), 2)
+        self.assertEqual(page.count('name="dialogs"'), 2)
+        expired = _relogin({"relogin_stage": "start", "consent_active": True,
+                            "relogin_error": "qr_expired"})
+        self.assertIn("Срок действия QR-кода истёк. Повторите вход.", expired)
+
+    def test_qr_javascript_generates_nonce_locally_and_clears_late_frames(self):
+        source = (Path(__file__).parent.parent / "src/sunny_digest/security.js").read_text(encoding="utf-8")
+        self.assertIn("crypto.getRandomValues(new Uint8Array(32))", source)
+        self.assertIn("Math.floor(280 / (rows.length + border * 2))", source)
+        self.assertIn('api("qr_frame", {nonce:value})', source)
+        self.assertIn("setTimeout(poll, 700)", source)
+        self.assertIn("expiryTimer = setTimeout", source)
+        self.assertIn("expired = true; clear()", source)
+        self.assertIn("finish.finally(() => stopQR())", source)
+        self.assertIn("addEventListener(\"pagehide\", () => stopQR(true)", source)
+        self.assertIn("context.imageSmoothingEnabled = false", source)
 
     def test_locked_and_bootstrap_states_have_the_expected_limited_forms(self):
         base = status()

@@ -1,7 +1,9 @@
 """Offline recovery of a revoked locked session, incident 763."""
+import asyncio
 import hashlib
 import json
 import unittest
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -16,6 +18,8 @@ from sunny_digest.telegram_gateway import TelethonGateway
 
 
 START = {"step": "start", "phone": "+15551234567", "removed": "yes", "dialogs": "yes"}
+QR = {"step": "qr", "nonce": "d" * 64, "removed": "yes", "dialogs": "yes"}
+QR_URL = "tg://login?token=" + "synthetic_fixture_" * 3
 CODE = {"step": "code", "code": "78412"}
 PASSWORD = {"step": "password", "password": "test-password-canary"}
 
@@ -99,6 +103,185 @@ class TestBugLockedTelegram20261218(unittest.IsolatedAsyncioTestCase):
 
     async def step(self, payload):
         return await self.signed("telegram_relogin", payload)
+
+    async def qr_step(self, view, payload=QR):
+        begin = await self.guardian.begin({"operation": "telegram_relogin", "payload": payload,
+                                           "view_token": view})
+        return await self.guardian.finish({
+            "challenge_id": begin["challenge_id"],
+            "credential": fixture.assertion(begin["public_key"]["challenge"], self.fx.key)})
+
+    async def frame(self, view, nonce=QR["nonce"], role="admin", uid=1002):
+        return await dispatch(self.guardian, role, uid, {"command": "qr_frame",
+                              "data": {"nonce": nonce, "view_token": view}})
+
+    async def test_qr_scoped_to_signing_tab_and_hidden_from_status(self):
+        view = self.guardian._issue_view()
+        other = self.guardian._issue_view()
+        self.assertEqual(await self.frame(view), {})
+        shown = asyncio.Event()
+        scanned = asyncio.Event()
+        async def scan(show, check):
+            check()
+            show(self.new, QR_URL, fixture.NOW + timedelta(seconds=30))
+            shown.set()
+            await scanned.wait()
+            show(self.new, None, None)
+            return self.new, False
+        self.gateway.authorize_qr = AsyncMock(side_effect=scan)
+        task = asyncio.create_task(self.qr_step(view))
+        try:
+            await asyncio.wait_for(shown.wait(), 5)
+            frame = await self.frame(view)
+            self.assertEqual(set(frame), {"rows", "expires_in"})
+            self.assertTrue(all(set(line) == {"0", "1"} for line in frame["rows"]))
+            self.assertTrue(21 <= len(frame["rows"]) <= 97)
+            self.assertEqual(frame["expires_in"], 30)
+            self.assertFalse(self.guardian._view_valid(view))
+            self.assertEqual(await self.frame(other), {})
+            self.assertEqual(await self.frame(view, "f" * 64), {})
+            with self.assertRaisesRegex(ValueError, "jobs identity is invalid"):
+                await self.frame(view, role="jobs", uid=1001)
+            for uid in (1001, 1000):
+                with self.assertRaises(PermissionError):
+                    await self.frame(view, uid=uid)
+            for token in (None, view, other):
+                result = await self.guardian.status(token)
+                self.assertNotIn("rows", result)
+                self.assertFalse(result["view_authorized"])
+        finally:
+            scanned.set()
+            result = await task
+        self.assertEqual(result["relogin_stage"], "done")
+        self.assertEqual(await self.frame(view), {})
+        self.assertNotIn("rows", result)
+        self.assertNotIn(QR_URL, json.dumps(result))
+        self.assertNotIn(QR["nonce"], json.dumps(result))
+        self.gateway.send_code.assert_not_called()
+        self.assertEqual(self.gateway.recover_peers.await_count, 1)
+        self.assertEqual(read_json(self.paths.watch_state), self.watch)
+        self.assertEqual(read_json(self.paths.acknowledged), self.ack)
+        self.assertEqual(self.guardian.engine._session_text(), self.new)
+
+    async def test_qr_needs_live_view_signed_consent_binding_and_lost_device(self):
+        view = self.guardian._issue_view()
+        self.gateway.authorize_qr = AsyncMock()
+        for invalid in ({**QR, "nonce": "bad"}, {**QR, "nonce": None}, {**QR, "dialogs": "no"},
+                        {**QR, "removed": "no"}, {**QR, "phone": START["phone"]}, {**QR, "view_hash": "e"*64}):
+            with self.assertRaises(ValueError):
+                await self.qr_step(view, invalid)
+        with self.assertRaises(ValueError):
+            await self.step(QR)
+        with self.assertRaises(ValueError):
+            await self.qr_step("not-a-view")
+        atomic_write_json(self.pin, owner_pin("wrong-source"))
+        with self.assertRaises(ValueError):
+            await self.qr_step(view)
+        atomic_write_json(self.pin, owner_pin(self.source))
+        self.probe.side_effect = [True]
+        self.assertEqual((await self.qr_step(view))["relogin_error"], "still_active")
+        self.gateway.authorize_qr.assert_not_called()
+        self.gateway.recover_peers.assert_not_called()
+
+    async def test_qr_2fa_keeps_only_candidate_until_new_signed_password(self):
+        self.gateway.authorize_qr = AsyncMock(return_value=(self.new, True))
+        result = await self.qr_step(self.guardian._issue_view())
+        self.assertEqual(result["relogin_stage"], "password")
+        self.assertEqual(self.old, self.guardian.vault.snapshot["records"])
+        self.gateway.recover_peers.assert_not_called()
+        self.assertEqual((await self.step(PASSWORD))["relogin_stage"], "done")
+        self.assertEqual(self.gateway.authorize_relogin.await_args.args[:3], (self.new, "", ""))
+        self.assertEqual(self.gateway.recover_peers.await_count, 1)
+
+    async def test_qr_aborted_attempt_cannot_be_replayed_or_keep_showing_a_frame(self):
+        view = self.guardian._issue_view()
+        shown = asyncio.Event()
+        async def stalled(show, check):
+            show(self.new, QR_URL, fixture.NOW + timedelta(seconds=30))
+            shown.set()
+            await asyncio.Event().wait()
+        self.gateway.authorize_qr = AsyncMock(side_effect=stalled)
+        task = asyncio.create_task(self.qr_step(view))
+        await asyncio.wait_for(shown.wait(), 5)
+        self.assertTrue(await self.frame(view))
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(await self.frame(view), {})
+        self.gateway.logout_candidate.assert_awaited_once_with(self.new)
+        with self.assertRaises(ValueError):
+            await self.qr_step(view)
+        self.gateway.authorize_qr.assert_awaited_once()
+        self.gateway.recover_peers.assert_not_called()
+        self.assertFalse(self.runtime.ready)
+
+    async def test_only_the_signing_tab_can_dismiss_an_unscanned_qr(self):
+        view = self.guardian._issue_view()
+        shown = asyncio.Event()
+        async def stalled(show, check):
+            show(self.new, QR_URL, fixture.NOW + timedelta(seconds=30))
+            shown.set()
+            await asyncio.Event().wait()
+        self.gateway.authorize_qr = AsyncMock(side_effect=stalled)
+        async def dismiss(token, nonce):
+            return await dispatch(self.guardian, "admin", 1002, {"command": "qr_dismiss",
+                                  "data": {"nonce": nonce, "view_token": token}})
+        task = asyncio.create_task(self.qr_step(view))
+        try:
+            await asyncio.wait_for(shown.wait(), 5)
+            self.assertEqual(await dismiss("wrong", QR["nonce"]), {})
+            self.assertEqual(await dismiss(view, "f" * 64), {})
+            self.assertTrue(await self.frame(view))
+            self.assertEqual(await dismiss(view, QR["nonce"]), {})
+            self.assertEqual(await self.frame(view), {})
+            self.assertEqual(await dismiss(view, QR["nonce"]), {})
+            result = await asyncio.wait_for(task, 5)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(result["relogin_error"], "qr_cancelled")
+        self.assertEqual(result["relogin_stage"], "start")
+        self.gateway.logout_candidate.assert_awaited_once_with(self.new)
+        self.gateway.recover_peers.assert_not_called()
+        self.assertEqual(self.old, self.guardian.vault.snapshot["records"])
+        self.assertFalse(self.runtime.ready)
+
+    async def test_qr_expired_view_during_passkey_does_not_contact_telegram(self):
+        view = self.guardian._issue_view()
+        self.fx.clock.value += 890
+        begin = await self.guardian.begin({"operation": "telegram_relogin", "payload": QR,
+                                           "view_token": view})
+        self.fx.clock.value += 11
+        with self.assertRaisesRegex(ValueError, "QR view expired"):
+            await self.guardian.finish({
+                "challenge_id": begin["challenge_id"],
+                "credential": fixture.assertion(begin["public_key"]["challenge"], self.fx.key)})
+        self.gate.assert_not_called()
+        self.probe.assert_not_called()
+
+    async def test_qr_expiration_discards_image_and_logs_out_only_candidate(self):
+        view = self.guardian._issue_view()
+        async def timeout(show, check):
+            show(self.new, QR_URL, fixture.NOW + timedelta(seconds=30))
+            self.fx.clock.value += 31
+            self.assertEqual(await self.frame(view), {})
+            raise TimeoutError
+        self.gateway.authorize_qr = AsyncMock(side_effect=timeout)
+        result = await self.qr_step(view)
+        self.assertEqual(result["relogin_error"], "qr_expired")
+        self.assertEqual(await self.frame(view), {})
+        self.gateway.logout_candidate.assert_awaited_once_with(self.new)
+        self.assertEqual(self.old, self.guardian.vault.snapshot["records"])
+        self.gateway.recover_peers.assert_not_called()
+
+    async def test_qr_wrong_owner_does_not_replace_original(self):
+        self.gateway.authorize_qr = AsyncMock(return_value=(self.new, False))
+        self.gateway.recover_peers.side_effect = PermissionError("wrong account")
+        result = await self.qr_step(self.guardian._issue_view())
+        self.assertEqual(result["relogin_error"], "account")
+        self.gateway.logout_candidate.assert_awaited_once_with(self.new)
+        self.assertEqual(self.old, self.guardian.vault.snapshot["records"])
 
     async def test_passkey_2fa_exact_peers_and_restart(self):
         with self.assertRaises(RuntimeError):

@@ -324,7 +324,13 @@ class TestBugNativePackageFixture20261020(unittest.TestCase):
             # the real public files into a separate frozen context.
             with mock.patch.object(check_native_release, "command", side_effect=git_inventory):
                 manifest = check_native_release.freeze(ROOT, context)
-            self.assertEqual(manifest["unittest_count"], 561)
+            # Compare the Linux pin with actual discovery. Repeating the same
+            # stale literal here missed 16 new tests in the 0.3.4 candidate.
+            loader = unittest.TestLoader()
+            discovered = loader.discover(str(ROOT / "tests")).countTestCases()
+            self.assertFalse(loader.errors)
+            self.assertGreater(discovered, 0)
+            self.assertEqual(manifest["unittest_count"], discovered)
             check_native_release.audit_context(context)
             self.assertTrue((context / "CLAUDE.md").is_symlink())
             self.assertEqual((context / "CLAUDE.md").readlink(), Path("AGENTS.md"))

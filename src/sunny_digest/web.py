@@ -134,6 +134,7 @@ def _layout(content: str, csrf: str, notice: str = "", *, allow_reset: bool = Tr
     .relogin {{ padding-bottom:20px;margin-bottom:20px;border-bottom:1px solid var(--line) }}
     .relogin summary {{ cursor:pointer;font-weight:700 }}
     .relogin a {{ color:var(--accent) }}
+    .qr-code:not([hidden]) {{ display:block;max-width:100%;height:auto;image-rendering:pixelated;background:#fff }}
     .check {{ display:flex;grid-template-columns:none;align-items:flex-start;gap:9px;font-weight:500 }}
     .check input {{ width:auto;margin-top:5px }}
     footer {{ color:#6f809e;text-align:center;margin:18px 0;font-size:12px }}

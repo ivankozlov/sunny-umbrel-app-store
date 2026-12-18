@@ -165,6 +165,19 @@ disable the library's update loop and automatic difference fetch in that hook,
 including the isolated authorization probe and logout. The transport regression
 test exercises the real connection path with a synthetic MTProto sender.
 
+QR recovery uses a fresh Telegram key and a bounded wait for
+`UpdateLoginToken` on that connection only. A scan can require DC migration
+or a separate passkey-confirmed password step. The same owner and group checks
+apply before committing the new session. There is no background renewal.
+The guardian generates the QR matrix locally. The web peer can fetch it only
+with the originating view cookie and the random tab nonce bound to the signed
+request. Starting recovery invalidates that cookie for all other operations.
+The matrix is as sensitive as the token. It stays out of normal status, URLs,
+files and logs and expires with the pending attempt.
+The same tab can relinquish its display grant before redemption. This cancels
+only the waiting child. The signed parent still cleans up the candidate.
+Closing the page requests the same cancellation on a best-effort basis.
+
 ## Incident response
 
 1. In Telegram, terminate the `Sunny Umbrel` session.

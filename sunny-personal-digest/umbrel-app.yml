@@ -1,9 +1,9 @@
 manifestVersion: 1
 id: sunny-personal-digest
-disabled: false
+disabled: true
 category: automation
 name: Sunny Personal Chats
-version: "0.3.3"
+version: "0.3.4"
 tagline: One daily digest and morning read receipts for selected chats
 description: >-
   Resolves message links for only the explicitly selected Telegram groups.
@@ -27,12 +27,10 @@ description: >-
   only after a public multi-architecture GHCR image has been published, verified,
   and pinned by immutable digest.
 releaseNotes: >-
-  Request an issue at any time with a passkey. Only new messages are included.
-  Read acknowledgements are optional for manual runs.
-  Recover a lost Telegram session with a passkey after the operator binds the
-  original Sunny account. A confirmed login can refresh access to the same
-  groups once, preserving settings and delivery history. No factory reset or
-  new baseline is required.
+  Scan a QR code with Telegram on your phone to recover a lost session when
+  the login code does not arrive. Confirm the request with your passkey.
+  Two-step verification and the original account check still apply.
+  Existing groups, settings, delivery history and on-demand issues are preserved.
   Installation remains disabled pending Linux, HTTPS, owner-passkey and
   immutable multi-architecture release acceptance.
   The collector wire protocol remains 0.2.1.

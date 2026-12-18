@@ -435,8 +435,15 @@ The original account must be established independently of the new login.
 
 Open the trusted HTTPS page, unlock and choose **Повторный вход в Telegram**.
 Confirm the old device is absent and allow one lookup of up to 500 dialogs.
-Enter the original phone number, code and, if requested, Telegram password.
-Confirm each step with a passkey. An interrupted attempt expires after ten minutes
+In 0.3.4, open Telegram on a phone already signed in to the original account.
+Choose Settings → Devices → Link Desktop Device. On the trusted Sunny page on
+a second screen, choose **Показать QR-код** and confirm with a passkey.
+Scan only the code on that page. Never send anyone a screenshot. One request
+shows one short-lived code. Choose **Отменить вход** to dismiss it before
+scanning. Request a new one if it expires.
+Alternatively, open **Войти по номеру телефона** and enter the original number
+and code. Both paths can require the Telegram two-step verification password.
+Confirm each step with a passkey. An interrupted password step expires after ten minutes
 or on restart. If prompted, inspect Telegram Devices and revoke any orphaned login.
 The new account must match the binding and include every original group. Recovery
 refreshes session-specific access hashes without reading history, marking messages
@@ -553,8 +560,9 @@ source references within each batch. If the batch limit is reached, the issue
 reports the remaining history and advances only through the processed range.
 The morning window, vault and collector wire `0.2.1` stay the same.
 
-The disabled `0.3.3` candidate adds owner-bound locked session recovery and on-demand issues.
-The collector wire remains `0.2.1`.
+Version `0.3.3` added owner-bound locked session recovery and on-demand issues.
+The disabled `0.3.4` candidate adds QR login to that recovery flow. The collector
+wire remains `0.2.1`.
 
 Never overwrite a version tag, use a mutable tag without its digest, or enable the
 app before both the repository and image are available through the explicitly approved

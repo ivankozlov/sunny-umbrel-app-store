@@ -130,6 +130,9 @@ def _relogin(status: Dict[str, Any]) -> str:
         "send": "Telegram не прислал код. Проверьте номер и повторите попытку позже.",
         "code": "Не удалось подтвердить код. Начните вход заново.",
         "password": "Не удалось подтвердить пароль. Начните вход заново.",
+        "qr": "Не удалось создать QR-код. Повторите вход.",
+        "qr_expired": "Срок действия QR-кода истёк. Повторите вход.",
+        "qr_cancelled": "Вход по QR-коду отменён.",
         "probe": "Telegram не подтвердил новую сессию. Попробуйте позже.",
         "account": "Это другой аккаунт. Войдите в Telegram с прежним номером.",
         "groups": "Не удалось подтвердить доступ ко всем группам. Проверьте их в Telegram.",
@@ -139,20 +142,28 @@ def _relogin(status: Dict[str, Any]) -> str:
         notice += f'<p class="warn">{message} Настройки сохранены.</p>'
     form = ('<form class="secure-operation" method="post" autocomplete="off" '
             'data-operation="telegram_relogin"><input type="hidden" name="step" value="')
+    confirmations = '''<label class="check"><input type="checkbox" name="removed" value="yes" required>
+В Telegram в разделе «Устройства» нет активной сессии Sunny Umbrel.</label>
+<label class="check"><input type="checkbox" name="dialogs" value="yes" required>
+Разрешаю один раз получить до 500 диалогов для восстановления доступа к прежним группам.
+Telegram передаст последние сообщения. Sunny не сохранит их и не отметит прочитанными.</label>'''
     if stage == "start":
         opened = " open" if notice else ""
         return f"""<details{opened}><summary>Повторный вход в Telegram</summary>
 {notice}<p>Войдите в прежний аккаунт. Группы, настройки и история доставки сохранятся.
 Каждый шаг нужно подтвердить ключом доступа (passkey).</p>
+{form}qr" data-qr-relogin>
+<p>В Telegram откройте «Настройки» → «Устройства» → «Подключить устройство» и отсканируйте код.</p>
+<canvas class="qr-code" hidden aria-label="QR-код для входа в Telegram"></canvas>
+<button type="button" data-qr-dismiss hidden>Отменить вход</button>
+{confirmations}
+<button type="submit">Показать QR-код</button></form>
+<details><summary>Войти по номеру телефона</summary>
 {form}start">
 <label>Номер телефона с кодом страны<input type="tel" name="phone" placeholder="+79991234567"
  pattern="[+][0-9]{{7,15}}" required></label>
-<label class="check"><input type="checkbox" name="removed" value="yes" required>
-В Telegram в разделе «Устройства» нет активной сессии Sunny Umbrel.</label>
-<label class="check"><input type="checkbox" name="dialogs" value="yes" required>
-Разрешаю один раз получить до 500 диалогов для восстановления доступа к прежним группам.
-Telegram передаст последние сообщения. Sunny не сохранит их и не отметит прочитанными.</label>
-<button type="submit">Запросить код</button></form></details>"""
+{confirmations}
+<button type="submit">Запросить код</button></form></details></details>"""
     if stage == "code":
         fields = ('<label>Код из Telegram<input type="password" name="code" inputmode="numeric" '
                   'autocomplete="one-time-code" pattern="[0-9]{4,10}" required></label>')
@@ -160,7 +171,7 @@ Telegram передаст последние сообщения. Sunny не со
         fields = '<label>Пароль двухэтапной проверки Telegram<input type="password" name="password" required></label>'
     else:
         return ""
-    return (notice + '<h2>Вход в Telegram</h2><p>Завершите вход в течение 10 минут после запроса кода.</p>'
+    return (notice + '<h2>Вход в Telegram</h2><p>Завершите вход в течение 10 минут после начала.</p>'
             + form + stage + '">' + fields + '<button type="submit">Подтвердить вход</button></form>'
             + form + 'cancel"><button class="secondary" type="submit">Отменить вход</button></form>')
 
@@ -346,8 +357,19 @@ class SecureHandler(BaseHTTPRequestHandler):
             raise ValueError("API request fields are invalid")
         command, data = request["command"], request["data"]
         if command == "operation_begin":
-            if not isinstance(data, dict) or set(data) != {"operation", "payload"} or data["operation"] not in _OPERATIONS:
+            if (not isinstance(data, dict) or set(data) != {"operation", "payload"}
+                    or not isinstance(data["payload"], dict) or data["operation"] not in _OPERATIONS):
                 raise ValueError("operation is invalid")
+            if data["operation"] == "telegram_relogin" and data["payload"].get("step") == "qr":
+                payload = data["payload"]
+                if (set(payload) != {"step", "removed", "dialogs", "nonce"}
+                        or payload["removed"] != "yes" or payload["dialogs"] != "yes"
+                        or not isinstance(payload["nonce"], str) or not _HEX.fullmatch(payload["nonce"])):
+                    raise ValueError("QR recovery is invalid")
+                token = _cookie(self.headers.get("Cookie", ""), VIEW_COOKIE)
+                if not token or not _TOKEN.fullmatch(token):
+                    raise PermissionError("view lease is required")
+                return self.server.ipc.request(command, {**data, "view_token": token})
         elif command == "operation_finish":
             if not isinstance(data, dict) or not {"challenge_id", "credential"} <= set(data) or set(data) - {"challenge_id", "credential", "passphrase"}:
                 raise ValueError("finish is invalid")
@@ -364,6 +386,13 @@ class SecureHandler(BaseHTTPRequestHandler):
             if not token or not _TOKEN.fullmatch(token):
                 raise PermissionError("view lease is required")
             return self.server.ipc.request(data["command"], {"value": data["value"], "view_token": token})
+        elif command in {"qr_frame", "qr_dismiss"}:
+            if not isinstance(data, dict) or set(data) != {"nonce"} or not isinstance(data["nonce"], str) or not _HEX.fullmatch(data["nonce"]):
+                raise ValueError("QR frame is invalid")
+            token = _cookie(self.headers.get("Cookie", ""), VIEW_COOKIE)
+            if not token or not _TOKEN.fullmatch(token):
+                raise PermissionError("view lease is required")
+            return self.server.ipc.request(command, {"nonce": data["nonce"], "view_token": token})
         elif command == "run_now":
             if data != {}:
                 raise ValueError("run_now is invalid")

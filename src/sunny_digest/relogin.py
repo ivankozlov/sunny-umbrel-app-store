@@ -89,9 +89,34 @@ class TelegramRelogin:
 
     def clear(self):
         self.pending = None
+        self._qr = None
         self.error = None
         self.done = False
         self.done_until = 0
+
+    def qr_frame(self, guardian, view, nonce, *, dismiss=False):
+        # The previous view has lost all rights to the status page. Only its
+        # original tab knows the random nonce included in the passkey grant.
+        if not self._qr:
+            return {}
+        view_hash, expected, deadline, rows, waiter = self._qr
+        left = int(deadline - guardian._boottime())
+        if left <= 0:
+            self._qr = None
+            return {}
+        if (not isinstance(view, str) or len(view) > 128
+                or not secrets.compare_digest(view_hash, hashlib.sha256(view.encode()).digest())
+                or not isinstance(nonce, str) or not re.fullmatch("[0-9a-f]{64}", nonce)
+                or not secrets.compare_digest(nonce, expected)):
+            return {}
+        if dismiss:
+            # Only withdraw this tab's outstanding display grant. Cancel the
+            # bounded child, never the parent that disconnects and cleans up.
+            self._qr = None
+            self.error = "qr_cancelled"
+            waiter.cancel()
+            return {}
+        return {"rows": rows, "expires_in": left}
 
     def expire(self, now):
         if self.done and now >= self.done_until:
@@ -124,10 +149,11 @@ class TelegramRelogin:
         step = payload.get("step")
         if not pin or (self.pending and (source, pin) != (self.pending.source, self.pending.owner)):
             raise ValueError("trusted owner binding required")
-        if step == "start" and self.pending is None:
-            if (set(payload) == {"step", "phone", "removed", "dialogs"}
+        if step in ("start", "qr") and self.pending is None:
+            key, pattern = ("nonce", "[0-9a-f]{64}") if step == "qr" else ("phone", r"\+[0-9]{7,15}")
+            if (set(payload) == {"step", key, "removed", "dialogs"}
                     and payload["removed"] == payload["dialogs"] == "yes"
-                    and isinstance(payload["phone"], str) and re.fullmatch(r"\+[0-9]{7,15}", payload["phone"])):
+                    and isinstance(payload[key], str) and re.fullmatch(pattern, payload[key])):
                 return settings, pin
         elif self.pending:
             if step == "cancel" and set(payload) == {"step"}:
@@ -140,8 +166,10 @@ class TelegramRelogin:
                     return settings, pin
         raise ValueError("invalid Telegram recovery step")
 
-    async def execute(self, guardian, payload):
+    async def execute(self, guardian, payload, *, qr_view=None):
         settings, pin = self.validate(guardian, payload)
+        if payload["step"] == "qr" and qr_view is None:
+            raise ValueError("missing QR view")
         pending = self.pending
         self.clear()  # A signed continuation can only be consumed once.
         if payload["step"] == "cancel":
@@ -150,13 +178,14 @@ class TelegramRelogin:
         try:
             # Leave room for revocation/cleanup within the web IPC deadline.
             async with asyncio.timeout(115):
-                await self._exchange(guardian, engine, settings, pin, pending, payload)
+                await self._exchange(guardian, engine, settings, pin, pending, payload, qr_view)
         except (Exception, asyncio.CancelledError):
             if guardian.vault._snapshot is None or asyncio.current_task().cancelling():
                 raise
             self.pending = None
             self.error = self.error or "failed"
         finally:
+            self._qr = None
             try:
                 await engine._stop_vpn()
             except BaseException:
@@ -172,7 +201,7 @@ class TelegramRelogin:
             engine._vpn_reresolve_after_mono = None
             engine._write_status(last_result="telegram_reauthorized", last_error_type=None)
 
-    async def _exchange(self, guardian, engine, settings, pin, pending, payload):
+    async def _exchange(self, guardian, engine, settings, pin, pending, payload, qr_view):
         epoch = engine._capture_epoch()
         paths = engine.paths
         source = settings["source_id"]
@@ -221,6 +250,7 @@ class TelegramRelogin:
                 return
             check()
             engine._mark_session_outstanding()
+        if payload["step"] == "start":
             self.error = "send"
             # Telegram may authorize immediately (auth.sentCodeSuccess).
             atomic_write_bytes(marker, b"check-device\n")
@@ -239,19 +269,46 @@ class TelegramRelogin:
         # A crash after sign-in can leave a live device. Persist this before
         # the request, never resume an interrupted attempt or replay a lookup.
         atomic_write_bytes(marker, b"check-device\n")
-        session = pending.session
-        self.error = pending.step
+        session = pending.session if pending else None
+        self.error = payload["step"]
         try:
-            session, needs_password = await engine._bounded_external(
-                gateway.authorize_relogin(session, pending.phone, pending.code_hash, check,
-                                          **{pending.step: payload[pending.step]}),
-                TELEGRAM_SETUP_TIMEOUT_S)
+            if payload["step"] == "qr":
+                def show(candidate, url, expires):
+                    nonlocal session
+                    self._qr = None
+                    # Remember the latest DC key even when migration or
+                    # cancellation interrupts the authorizing RPC.
+                    if _session_key(candidate) == old_key:
+                        raise ValueError("existing Telegram key")
+                    session = candidate
+                    if url is not None:
+                        check()
+                        ttl = (expires - engine.clock()).total_seconds()
+                        if not 0 < ttl <= 90:
+                            raise TimeoutError
+                        deadline = guardian._boottime() + ttl
+                        self._qr = (qr_view, payload["nonce"], deadline, _qr_rows(url), asyncio.current_task())
+
+                try:
+                    session, needs_password = await engine._bounded_external(
+                        gateway.authorize_qr(show, check), TELEGRAM_SETUP_TIMEOUT_S)
+                except TimeoutError:
+                    self.error = "qr_expired"
+                    raise
+                finally:
+                    self._qr = None
+            else:
+                session, needs_password = await engine._bounded_external(
+                    gateway.authorize_relogin(session, pending.phone, pending.code_hash, check,
+                                              **{pending.step: payload[pending.step]}),
+                    TELEGRAM_SETUP_TIMEOUT_S)
             if needs_password:
                 check()
-                if pending.step != "code" or _session_key(session) == old_key:
+                if payload["step"] not in ("code", "qr") or _session_key(session) == old_key:
                     raise ValueError("invalid password continuation")
                 marker.unlink()
-                self.pending = PendingLogin(source, pin, pending.expires, "", "", session, "password")
+                expires = pending.expires if pending else guardian._boottime() + 600
+                self.pending = PendingLogin(source, pin, expires, "", "", session, "password")
                 self.error = None
                 return
             self.error = "probe"
@@ -281,7 +338,7 @@ class TelegramRelogin:
             self.done_until = guardian._boottime() + 900
         except BaseException:
             # After an ambiguous replace/fsync the candidate may be canonical.
-            if not self.done and guardian.vault._snapshot is not None:
+            if session and not self.done and guardian.vault._snapshot is not None:
                 try:
                     if (_session_key(session) != old_key and await engine._bounded_external(
                             gateway.logout_candidate(session), 20) is True):
@@ -290,3 +347,12 @@ class TelegramRelogin:
                     if guardian.vault._snapshot is None:
                         raise
             raise
+
+
+def _qr_rows(url):
+    """Encode locally. No URI in HTML, request URLs, persisted state or logs."""
+    import segno
+    if not isinstance(url, str) or not re.fullmatch(r"tg://login\?token=[A-Za-z0-9_-]{1,256}", url):
+        raise ValueError("invalid Telegram login token")
+    matrix = segno.make_qr(url, error="m").matrix
+    return ["".join("1" if bit else "0" for bit in row) for row in matrix]

@@ -25,7 +25,7 @@ def verify_image(context: Path) -> tuple[dict, Path]:
 
     if Path(sunny_digest.__file__).resolve().parent != Path("/app/src/sunny_digest"):
         raise RuntimeError("package is not imported from the production image")
-    if (APP_VERSION, COLLECTOR_VERSION) != ("0.3.3", "0.2.1"):
+    if (APP_VERSION, COLLECTOR_VERSION) != ("0.3.4", "0.2.1"):
         raise RuntimeError("image version differs")
     manifest = json.loads((context / "probe-manifest.json").read_text())
     files = manifest["files"]

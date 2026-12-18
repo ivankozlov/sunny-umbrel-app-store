@@ -21,12 +21,14 @@ from urllib.parse import urlsplit
 from playwright.async_api import async_playwright
 
 from sunny_digest.authn import WebAuthnAuthorizer
+from sunny_digest.relogin import _qr_rows
 from sunny_digest.secure_web import SecureAppServer, SecureHandler
 from sunny_digest.settings import validate_configure
 
 
 ORIGIN = "https://admin.example.test"
 VIEW = "synthetic_view_lease_" + "a" * 32
+TEST_QR = "tg://login?token=synthetic_QR_browser_test_" + "z" * 24
 
 
 class PolicyFixture:
@@ -37,6 +39,10 @@ class PolicyFixture:
         self.state = "uninitialized"
         self.phase = "fresh"
         self.relogin = None
+        self.qr_nonce = None
+        self.qr_polls = 0
+        self.qr_dismissed = False
+        self.scanned = threading.Event()
         self.manual_result = None
         self.calls = []
         self.unavailable_reads = 0
@@ -61,6 +67,20 @@ class PolicyFixture:
 
     def request(self, command, data=None):
         self.calls.append((command, copy.deepcopy(data)))
+        if command in {"qr_frame", "qr_dismiss"}:
+            assert data["view_token"] == VIEW
+            if not self.qr_nonce:
+                return {}
+            assert data["nonce"] == self.qr_nonce
+            if command == "qr_dismiss":
+                self.qr_dismissed = True
+                self.scanned.set()
+                return {}
+            self.qr_polls += 1
+            if self.qr_dismissed and self.qr_polls >= 4:
+                self.scanned.set()
+                return {}
+            return {"rows": _qr_rows(TEST_QR), "expires_in": 30}
         if command == "status":
             if self.unavailable_reads:
                 self.unavailable_reads -= 1
@@ -78,6 +98,8 @@ class PolicyFixture:
             self.state = "locked" if bootstrap else "unlocked"
             return self.status() if bootstrap else {**self.status({"view_token": VIEW}), "view_token": VIEW}
         if command == "operation_begin":
+            if data["payload"].get("step") == "qr":
+                assert data["view_token"] == VIEW
             if data["operation"] == "configure":
                 validate_configure(data["payload"], datetime.now(timezone.utc))
             return self.auth.begin_operation(operation=data["operation"],
@@ -100,8 +122,22 @@ class PolicyFixture:
                 self.phase = "configured"
                 self.relogin = "start"
             elif grant.operation == "telegram_relogin":
-                assert grant.payload["step"] == self.relogin
-                self.relogin = {"start": "code", "code": "password", "password": "done"}[self.relogin]
+                step = grant.payload["step"]
+                if step == "qr":
+                    assert self.relogin == "start" and grant.payload["removed"] == grant.payload["dialogs"] == "yes"
+                    self.scanned.clear()
+                    self.qr_polls = 0
+                    second = self.qr_dismissed
+                    self.qr_nonce = grant.payload["nonce"]
+                    assert self.scanned.wait(8)
+                    self.qr_nonce = None
+                    self.relogin = "password" if second else "start"
+                elif step == "cancel":
+                    assert self.relogin == "password"
+                    self.relogin = "start"
+                else:
+                    assert step == self.relogin
+                    self.relogin = {"start": "code", "code": "password", "password": "done"}[self.relogin]
             elif grant.operation == "manual_digest":
                 assert grant.payload == {"mark_read": "yes"}
                 self.manual_result = "empty"
@@ -217,6 +253,42 @@ async def gate(browser_path, output):
             await page.set_viewport_size({"width": 390, "height": 844})
             await page.reload()
             await page.get_by_text("Повторный вход в Telegram", exact=True).click()
+            form = page.locator('form[data-operation="telegram_relogin"]:has([name="step"][value="qr"])')
+            assert not await form.evaluate("el => el.checkValidity()")
+            assert await form.locator("canvas").is_hidden()
+            for name in ("removed", "dialogs"):
+                await form.locator(f'[name="{name}"]').check()
+            await form.get_by_role("button", name="Показать QR-код").click()
+            canvas = form.locator("canvas")
+            await canvas.wait_for(state="visible", timeout=6000)
+            async with page.expect_navigation():
+                await form.get_by_role("button", name="Отменить вход").click()
+            assert await canvas.is_hidden()
+            assert sum(command == "qr_dismiss" for command, _ in fixture.calls) == 1
+            await page.get_by_text("Повторный вход в Telegram", exact=True).click()
+            for name in ("removed", "dialogs"):
+                await form.locator(f'[name="{name}"]').check()
+            await form.get_by_role("button", name="Показать QR-код").click()
+            await canvas.wait_for(state="visible", timeout=6000)
+            assert not await page.evaluate("document.documentElement.scrollWidth > innerWidth")
+            assert TEST_QR not in await page.content()
+            # Sample actual canvas pixels, including the four-module quiet zone.
+            rows = _qr_rows(TEST_QR)
+            pixels = await canvas.evaluate("""(el, count) => {
+                const scale = el.width / count;
+                if (!Number.isInteger(scale) || el.width !== el.height) return [];
+                const ctx = el.getContext('2d');
+                return Array.from({length: count}, (_, y) => Array.from({length: count}, (_, x) =>
+                    ctx.getImageData((x+.5)*scale, (y+.5)*scale, 1, 1).data[0] === 0 ? '1' : '0').join(''));
+            }""", len(rows) + 8)
+            margin = ["0" * (len(rows) + 8)] * 4
+            assert pixels == margin + ["0000" + row + "0000" for row in rows] + margin
+            await page.locator('form[data-operation="telegram_relogin"] [name="password"]').wait_for()
+            assert await page.locator("canvas.qr-code").count() == 0
+            async with page.expect_navigation():
+                await page.get_by_role("button", name="Отменить вход").click()
+            await page.get_by_text("Повторный вход в Telegram", exact=True).click()
+            await page.get_by_text("Войти по номеру телефона", exact=True).click()
             for step, field, value in (("start", "phone", "+15551234567"),
                                        ("code", "code", "12345"),
                                        ("password", "password", "synthetic-2fa")):
@@ -230,8 +302,9 @@ async def gate(browser_path, output):
                 async with page.expect_navigation(): await form.locator("button").click()
                 assert value not in await page.content()
             assert await page.get_by_text("Вход в Telegram подтверждён.", exact=False).is_visible()
-            assert sum(cmd == "operation_begin" and data["operation"] == "telegram_relogin"
-                       for cmd, data in fixture.calls) == 3
+            assert [data["payload"]["step"] for cmd, data in fixture.calls
+                    if cmd == "operation_begin" and data["operation"] == "telegram_relogin"] == [
+                        "qr", "qr", "cancel", "start", "code", "password"]
             form = page.locator('form[data-operation="manual_digest"]')
             assert not await form.locator('[name="mark_read"]').is_checked()
             assert await form.evaluate("el => el.scrollWidth <= el.clientWidth")

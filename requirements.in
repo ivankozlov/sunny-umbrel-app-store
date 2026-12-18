@@ -3,3 +3,4 @@ python-socks[asyncio]==2.8.2
 PyYAML==6.0.3
 cryptography==46.0.5
 webauthn==2.7.1
+segno==1.6.6

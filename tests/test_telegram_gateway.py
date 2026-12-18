@@ -4,7 +4,7 @@ import asyncio
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import sunny_digest.telegram_gateway as gateway_module
 from sunny_digest.models import DigestChat, PeerSpec, SelectedMessage
@@ -14,7 +14,7 @@ from sunny_digest.telegram_gateway import (
     TelethonGateway,
     parse_message_link,
 )
-from sunny_digest.version import MAX_PROMPT_BYTES
+from sunny_digest.version import APP_VERSION, MAX_PROMPT_BYTES
 
 
 CHAT_ID = -1_000_000_100_123
@@ -134,6 +134,193 @@ class GatewayUnderTest(TelethonGateway):
         return InputDialogPeer, GetPeerDialogsRequest
 
 
+class QrClient:
+    def __init__(self, responses):
+        self.responses = iter(responses)
+        self.session = SimpleNamespace(save=lambda: "qr-candidate")
+        self._updates_queue = asyncio.Queue()
+        self.connect = AsyncMock()
+        self.disconnect = AsyncMock()
+        self._switch_dc = AsyncMock()
+        self._on_login = AsyncMock()
+        self.requests = []
+
+    async def __call__(self, request):
+        self.requests.append(request)
+        value = next(self.responses)
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+
+class TestBugQrRecoveryGateway20261218(unittest.IsolatedAsyncioTestCase):
+    """763: QR recovery reads only the login-token notification, not updates."""
+
+    def gateway(self, client):
+        gateway = TelethonGateway(123, "a" * 32, {
+            "proxy_type": "socks5", "addr": "127.0.0.1",
+            "port": 7891, "rdns": True,
+        })
+        gateway.qr_clients = 0
+        def make_client():
+            gateway.qr_clients += 1
+            return client
+        gateway._qr_client = make_client
+        return gateway
+
+    @staticmethod
+    def token(*, seconds=30):
+        from telethon import types
+        return types.auth.LoginToken(
+            expires=datetime.now(timezone.utc) + timedelta(seconds=seconds), token=b"qr-token")
+
+    @staticmethod
+    def success():
+        from telethon import types
+        return types.auth.LoginTokenSuccess(types.auth.Authorization(types.User(id=7)))
+
+    async def test_accepts_only_login_token_from_supported_envelopes(self):
+        from telethon import functions, types
+        wrappers = (
+            types.UpdateShort(types.UpdateLoginToken(), None),
+            types.Updates([types.UpdateLoginToken()], [], [], None, 1),
+            types.UpdatesCombined([types.UpdateLoginToken()], [], [], None, 1, 2),
+        )
+        for update in wrappers:
+            with self.subTest(wrapper=type(update).__name__):
+                client = QrClient([self.token(), self.success()])
+                await client._updates_queue.put(object())
+                await client._updates_queue.put(update)
+                shown = []
+                gateway = self.gateway(client)
+                result = await gateway.authorize_qr(
+                    lambda *args: shown.append(args), lambda: None)
+                self.assertEqual(result, ("qr-candidate", False))
+                self.assertEqual(gateway.qr_clients, 1)
+                self.assertEqual(len(client.requests), 2)
+                self.assertTrue(all(isinstance(row, functions.auth.ExportLoginTokenRequest)
+                                    for row in client.requests))
+                self.assertEqual(shown[0][1], "tg://login?token=cXItdG9rZW4")
+                self.assertEqual(shown[-1], ("qr-candidate", None, None))
+                client._on_login.assert_awaited_once()
+                client.disconnect.assert_awaited_once()
+
+    async def test_migration_imports_token_and_clears_current_qr(self):
+        from telethon import functions, types
+        client = QrClient([
+            self.token(),
+            types.auth.LoginTokenMigrateTo(5, b"migrated"),
+            self.success(),
+        ])
+        await client._updates_queue.put(types.UpdateLoginToken())
+        shown = []
+        self.assertEqual(await self.gateway(client).authorize_qr(
+            lambda *args: shown.append(args), lambda: None), ("qr-candidate", False))
+        self.assertEqual([type(row) for row in client.requests], [
+            functions.auth.ExportLoginTokenRequest,
+            functions.auth.ExportLoginTokenRequest,
+            functions.auth.ImportLoginTokenRequest,
+        ])
+        client._switch_dc.assert_awaited_once_with(5)
+        self.assertEqual(shown[1], ("qr-candidate", None, None))
+        self.assertEqual(shown[-1], ("qr-candidate", None, None))
+
+    async def test_2fa_returns_current_session_and_timeout_and_cancel_cleanup(self):
+        from telethon import types
+        from telethon.errors import SessionPasswordNeededError
+
+        client = QrClient([self.token(), SessionPasswordNeededError(request=None)])
+        await client._updates_queue.put(types.UpdateLoginToken())
+        shown = []
+        self.assertEqual(await self.gateway(client).authorize_qr(
+            lambda *args: shown.append(args), lambda: None), ("qr-candidate", True))
+        self.assertEqual(shown[-1], ("qr-candidate", None, None))
+
+        timeout_client = QrClient([self.token(seconds=0.01)])
+        timeout_shown = []
+        with self.assertRaises(TimeoutError):
+            await self.gateway(timeout_client).authorize_qr(
+                lambda *args: timeout_shown.append(args), lambda: None)
+        self.assertEqual(timeout_shown[-1], ("qr-candidate", None, None))
+        timeout_client.disconnect.assert_awaited_once()
+
+        cancelled_client = QrClient([self.token()])
+        shown = []
+        task = asyncio.create_task(self.gateway(cancelled_client).authorize_qr(
+            lambda *args: shown.append(args), lambda: None))
+        await asyncio.sleep(0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(shown[-1], ("qr-candidate", None, None))
+        cancelled_client.disconnect.assert_awaited_once()
+
+    async def test_real_qr_client_sends_export_without_invoke_without_updates(self):
+        """Real update queue, switch_dc and serialization, offline MTProto."""
+        from telethon import errors, functions, types
+        from telethon.sessions import StringSession
+        gateway = TelethonGateway(123, "a" * 32, {
+            "proxy_type": "socks5", "addr": "127.0.0.1",
+            "port": 7891, "rdns": True,
+        })
+        client = gateway._qr_client()
+        sent = []
+        shown = []
+
+        async def connect(_connection):
+            client._sender.auth_key.key = bytes([client.session.dc_id]) * 256
+            return True
+
+        async def send(request, **_):
+            current = request
+            while hasattr(current, "query"):
+                self.assertNotIsInstance(current, functions.InvokeWithoutUpdatesRequest)
+                current = current.query
+            if isinstance(current, functions.help.GetConfigRequest):
+                return None
+            if isinstance(current, functions.users.GetUsersRequest):
+                raise errors.AuthKeyUnregisteredError(request=current)
+            sent.append(type(current))
+            if isinstance(current, functions.auth.ExportLoginTokenRequest):
+                if len(sent) == 1:
+                    await client._sender._handle_update(SimpleNamespace(obj=types.UpdateShort(
+                        types.UpdateLoginToken(), datetime.now(timezone.utc))))
+                    return self.token()
+                self.assertIsNone(shown[-1][1])  # scan already hid the code
+                return types.auth.LoginTokenMigrateTo(5, b"migrated")
+            if isinstance(current, functions.auth.ImportLoginTokenRequest):
+                self.assertEqual(current.token, b"migrated")
+                raise errors.SessionPasswordNeededError(request=current)
+            self.fail(f"unexpected Telegram RPC {type(current).__name__}")
+
+        client._sender.connect = connect
+        client._sender.send = send
+        client._get_dc = AsyncMock(return_value=SimpleNamespace(
+            id=5, ip_address="192.0.2.5", port=443))
+        with patch.object(gateway, "_qr_client", return_value=client):
+            session, password = await asyncio.wait_for(gateway.authorize_qr(
+                lambda *args: shown.append(args), lambda: None), timeout=5)
+        self.assertTrue(password)
+        self.assertEqual(StringSession(session).dc_id, 5)
+        self.assertNotEqual(shown[0][0], session)
+        self.assertEqual(shown[-1], (session, None, None))
+        self.assertEqual(sent, [functions.auth.ExportLoginTokenRequest] * 2
+                         + [functions.auth.ImportLoginTokenRequest])
+
+    async def test_clear_callback_error_still_disconnects(self):
+        from telethon import types
+        client = QrClient([self.token(), self.success()])
+        await client._updates_queue.put(types.UpdateLoginToken())
+
+        def show(_session, url, _expires):
+            if url is None:
+                raise RuntimeError("clear failed")
+
+        with self.assertRaisesRegex(RuntimeError, "clear failed"):
+            await self.gateway(client).authorize_qr(show, lambda: None)
+        client.disconnect.assert_awaited_once()
+
+
 class TestBugDigestMaterialLinks20260914(unittest.IsolatedAsyncioTestCase):
     """235: прямые ссылки должны переживать суточное удаление сообщений TNN."""
 
@@ -211,15 +398,19 @@ class TestBugTelegramMessageLinks20260811(unittest.IsolatedAsyncioTestCase):
             TelegramClient, None, None, StringSession, None, None, None)
 
         gateway._client("session")
+        gateway._qr_client()
 
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][1]["proxy"], {
-            "proxy_type": "socks5",
-            "addr": MIHOMO_SOCKS_HOST,
-            "port": MIHOMO_SOCKS_PORT,
-            "rdns": True,
-        })
-        self.assertNotIn("local_addr", calls[0][1])
+        self.assertEqual([args[0].value for args, _ in calls], ["session", ""])
+        self.assertEqual([kwargs["receive_updates"] for _, kwargs in calls], [False, True])
+        for _, kwargs in calls:
+            self.assertEqual(kwargs["proxy"], {
+                "proxy_type": "socks5",
+                "addr": MIHOMO_SOCKS_HOST,
+                "port": MIHOMO_SOCKS_PORT,
+                "rdns": True,
+            })
+            self.assertEqual(kwargs["app_version"], APP_VERSION)
+            self.assertNotIn("local_addr", kwargs)
 
     def test_parses_official_public_private_and_forum_links(self):
         self.assertEqual(

@@ -56,6 +56,15 @@ async def dispatch(guardian, role, uid, request):
         raise ValueError("status fields are invalid")
     if set(request) != {"command", "data"}:
         raise ValueError("admin request fields are invalid")
+    if command in {"qr_frame", "qr_dismiss"}:
+        data = request["data"]
+        if uid != 1002 or not isinstance(data, dict) or set(data) != {"nonce", "view_token"}:
+            raise PermissionError("QR frame requires the web peer")
+        guardian._require_unlocked()
+        # operation_finish holds the admin lock while the phone scans. This
+        # tab can only view or relinquish its existing one-shot grant.
+        return guardian.relogin.qr_frame(guardian, data["view_token"], data["nonce"],
+                                         dismiss=command == "qr_dismiss")
     if command == "operation_begin":
         return await guardian.begin(request["data"])
     if command == "operation_finish":

@@ -41,3 +41,11 @@ license text.
 Upstream project and source tag:
 
 https://github.com/yaml/pyyaml/tree/6.0.3
+
+## Segno 1.6.6
+
+The guardian encodes Telegram login QR codes locally with Segno 1.6.6.
+The installed hash-pinned distribution includes the BSD 3-Clause license
+and copyright notice in its package metadata.
+
+https://pypi.org/project/segno/1.6.6/
