@@ -4,7 +4,9 @@ import copy
 import json
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import test_collector as fx
@@ -71,6 +73,44 @@ class TestBugManualIssue20261218(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.gateway.peer_tops_calls, 0)
         self.assertFalse(self.paths.pending.exists())
 
+    async def test_old_tail_survives_lost_receipt_restart_and_morning_then_expires(self):
+        # A long outage followed by a partial manual issue. Even a second
+        # partial issue must keep the original floor, only for the busy chat.
+        cursors = {self.a: 1, self.b: 0}
+        fx.seed_digest_ack(self.paths, digest_date="2026-06-15", cursors=cursors)
+        self.transport.value = fx.gate(digest_sequence=2, digest_previous="c" * 64,
+                                       digest_cursors=cursors)
+        self.plan("04:30", "05:30")
+        rows = [SimpleNamespace(id=n, peer_id=self.a, date=fx.NOW - timedelta(days=40),
+                                message=f"row-{n} " + "x" * 1400, sender_id=7,
+                                sender=None, post_author=None, entities=[])
+                for n in range(1, 155)]
+        rows[0].date = fx.NOW - timedelta(days=55)
+        gateway = fx.TestBugDigestFairPromptBudget20260927._selector_gateway(
+            {self.a: rows, self.b: []})
+        gateway.boundary_cursor = AsyncMock(wraps=gateway.boundary_cursor)
+        self.collector = fx.collector_for(self.paths, gateway, self.transport, self.models)
+        self.transport.lose_digest_ack = True
+        with patch("sunny_digest.guardian_engine.MAX_DAILY_DIGEST_BATCHES", 1):
+            self.assertEqual((await self.run_manual())["last_result"], "error")
+            self.assertEqual(fx.read_json(self.paths.acknowledged)["sequence"], 1)
+            self.collector = fx.collector_for(self.paths, gateway, self.transport, self.models)
+            self.plan("05:10", "06:45")
+            self.transport.value["digest"].update(due=True, reason="due")
+            self.assertEqual((await self.collector.run_once())["last_result"], "uploaded_digest")
+            self.plan("12:00", "13:00")
+            self.assertEqual((await self.run_manual())["last_result"], "uploaded_digest")
+        self.assertEqual([msg.message_id for batch, *_ in self.models
+                          for chat in batch for msg in chat.messages], list(range(2, 155)))
+        self.assertEqual([item["digest"].endswith("Продолжу в следующем выпуске.")
+                          for item in self.transport.digest_uploads], [True, True, False])
+        self.assertEqual((await self.run_manual())["last_result"], "manual_empty")
+        times = [call.args[2] for call in gateway.boundary_cursor.await_args_list]
+        self.assertEqual(times[0], fx.NOW.replace(hour=4) - timedelta(days=52))
+        self.assertEqual(times[::2], [times[0], times[0], times[0], times[-1]])
+        self.assertEqual(times[3], fx.NOW.replace(hour=5, minute=10) - timedelta(hours=72))
+        self.assertEqual(times[-1], fx.NOW.replace(hour=12, minute=0) - timedelta(hours=72))
+
     async def test_read_only_confirmed_ranges_after_receipt(self):
         self.gateway.tops = {self.a: 501, self.b: 502}
         self.gateway.fetches[self.b] = fx.FetchResult(202, [])
@@ -111,6 +151,48 @@ class TestBugManualIssue20261218(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(canonical_digest_bytes(self.transport.digest_uploads[0]), raw)
         self.assertEqual(len(self.models), 1)
         self.assertEqual(self.gateway.read_batches, [])
+
+    async def test_partial_retry_keeps_metadata_local_and_both_notes_after_byte_trim(self):
+        cursors = {self.a: 90, self.b: 200}
+        fx.seed_digest_ack(self.paths, digest_date="2026-08-03", cursors=cursors)
+        self.transport.value = fx.gate(digest_sequence=2, digest_previous="c" * 64,
+                                       digest_cursors=cursors)
+        self.plan("12:00", "13:00")
+        self.transport.value["digest"]["max_upload_bytes"] = 2048
+        self.gateway.boundary[self.a] = 100
+        self.gateway.fetches[self.a] = [
+            fx.FetchResult(101, self.gateway.fetches[self.a].messages, True),
+            fx.FetchResult(101, [], True),
+        ]
+        self.collector.digest_function = AsyncMock(return_value="Важная строка\n" * 1200)
+        with patch("sunny_digest.guardian_engine.MAX_DAILY_DIGEST_BATCHES", 1), patch.object(
+                self.transport, "upload_digest", side_effect=TimeoutError) as send:
+            self.assertEqual((await self.run_manual())["last_result"], "error")
+        wire = send.await_args.args[0]
+        self.assertLessEqual(len(wire), 2048)
+        self.assertNotIn("continuation", json.loads(wire))
+        digest = json.loads(wire)["digest"]
+        self.assertTrue(digest.startswith(fx.DIGEST_SKIP_NOTE_HEAD))
+        self.assertIn(fx.DIGEST_TRUNCATION_NOTE, digest)
+        self.assertTrue(digest.endswith("\n\nПродолжу в следующем выпуске."))
+        pending = fx.read_json(self.paths.pending)
+        self.assertEqual(set(pending["continuation"]["floors"]), {str(self.a)})
+        bad = copy.deepcopy(pending)
+        bad["continuation"]["floors"][str(self.a)] = "2001-01-01T00:00:00+00:00"
+        fx.atomic_write_json(self.paths.pending, bad)
+        self.assertEqual((await self.run_manual())["last_result"], "error")
+        self.assertFalse(self.transport.digest_uploads)
+        fx.atomic_write_json(self.paths.pending, pending)
+        self.assertEqual((await self.run_manual())["last_result"], "uploaded_pending_digest")
+        self.assertEqual(canonical_digest_bytes(self.transport.digest_uploads[0]), wire)
+        self.collector.digest_function.assert_awaited_once()
+        ack = fx.read_json(self.paths.acknowledged)
+        self.assertEqual(ack["continuation"]["floors"], pending["continuation"]["floors"])
+        self.assertNotIn("retry", ack["continuation"])
+        ack["continuation"]["floors"].clear()
+        fx.atomic_write_json(self.paths.acknowledged, ack)
+        with self.assertRaisesRegex(ValueError, "continuation"):
+            self.collector._load_digest_ack(fx.SOURCE_ID, fx.CHAT_IDS)
 
     async def test_before_eight_then_normal_morning_then_another_manual(self):
         self.plan("04:30", "05:30")
@@ -154,6 +236,31 @@ class TestBugManualIssue20261218(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.collector.run_once())["last_result"], "uploaded_digest")
         self.assertNotIn("manual", self.transport.digest_uploads[0])
         self.assertEqual(len(self.models), 2)
+
+    async def test_expired_unaccepted_partial_rebuilds_from_the_original_floor(self):
+        self.plan("04:00", "05:00")
+        self.gateway.fetches[self.a] = [
+            fx.FetchResult(101, self.gateway.fetches[self.a].messages, True),
+            fx.FetchResult(101, [], True),
+        ]
+        with patch("sunny_digest.guardian_engine.MAX_DAILY_DIGEST_BATCHES", 1), patch.object(
+                self.transport, "upload_digest", side_effect=TimeoutError):
+            self.assertEqual((await self.run_manual())["last_result"], "error")
+        self.assertFalse(self.paths.acknowledged.exists())
+        self.assertTrue(fx.read_json(self.paths.pending)["continuation"])
+        # A rebuilt issue can fit entirely but still fail to reach the receiver.
+        self.plan("05:05", "06:05")
+        self.messages(111, 222)
+        with patch.object(self.transport, "upload_digest", side_effect=TimeoutError):
+            self.assertEqual((await self.run_manual())["last_result"], "error")
+        self.plan("06:10", "06:45")
+        self.transport.value["digest"].update(due=True, reason="due")
+        collector = fx.collector_for(self.paths, self.gateway, self.transport, self.models)
+        self.assertEqual((await collector.run_once())["last_result"], "uploaded_digest")
+        self.assertEqual(self.gateway.boundary_calls, self.gateway.boundary_calls[:2] * 3)
+        self.assertEqual([row["start"] for row in self.gateway.fetch_calls[-2:]], [0, 0])
+        self.assertNotIn("continuation", fx.read_json(self.paths.acknowledged))
+        self.assertNotIn("manual", self.transport.digest_uploads[0])
 
     async def test_invalid_manual_window_and_automatic_gate_refuse_before_fetch(self):
         for start, end in [("12:00", "13:01"), ("20:30", "21:01"), ("12:00", "12:00")]:
@@ -201,7 +308,9 @@ class TestBugManualIssue20261218(unittest.IsolatedAsyncioTestCase):
 class TestManualPasskey(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.case = test_relogin.TestBugLockedTelegram20261218()
-        self.addCleanup(self.case.doCleanups)
+        # The nested fixture has no asyncio runner of its own. Register its
+        # cleanups on the running case so TemporaryDirectory is closed here.
+        self.case.addCleanup = self.addCleanup
         await self.case.asyncSetUp()
         self.addAsyncCleanup(self.case.asyncTearDown)
         self.g = self.case.guardian

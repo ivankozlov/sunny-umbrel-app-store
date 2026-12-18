@@ -91,7 +91,7 @@ def freeze(source, output):
         target.chmod(0o644)
         hashes[name] = hashlib.sha256(blob).hexdigest()
     manifest = {"format": 1, "source_commit": command("git", "-C", str(source),
-                "rev-parse", "HEAD").strip(), "unittest_count": 577,
+                "rev-parse", "HEAD").strip(), "unittest_count": 584,
                 "files": hashes, "links": links}
     (output / "probe-manifest.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
     (output / "probe-manifest.json").chmod(0o644)
@@ -137,7 +137,7 @@ def audit_native(context, architecture, uid, *, bridge=False):
     manifest = audit_context(context)
     if (os.getuid() != uid or uid not in (1000, 1001)
             or Path(sunny_digest.__file__).resolve().parent != Path("/app/src/sunny_digest")
-            or (APP_VERSION, COLLECTOR_VERSION) != ("0.3.4", "0.2.1")):
+            or (APP_VERSION, COLLECTOR_VERSION) != ("0.3.5", "0.2.1")):
         raise RuntimeError("production image/role differs")
     audit_image(manifest, Path("/app/src"), Path("/app/requirements.txt"))
     audit_process(Path("/proc/self/status").read_text(), Path("/proc/self/limits").read_text(), uid)

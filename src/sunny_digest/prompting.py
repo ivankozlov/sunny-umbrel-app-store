@@ -276,6 +276,7 @@ def truncate_first_to_budget(message: SelectedMessage) -> SelectedMessage:
 # двух местах — при сборке текста (потолок дайджеста) и перед выгрузкой
 # (потолок приёмника), — и обе обязаны выглядеть для Ивана одинаково.
 DIGEST_TRUNCATION_NOTE = "\n\n[выпуск обрезан по лимиту]"
+CONTINUATION_NOTE = "Продолжу в следующем выпуске."
 
 
 # Пропуск, о котором выпуск обязан сказать вслух. Курсор чата подтягивается к
@@ -320,19 +321,39 @@ def prepend_digest_note(digest: str, note: str, limit: int) -> str:
     return fitted
 
 
-def fit_by_lines(text: str, size_of, limit: int) -> Optional[str]:
+def append_continuation(digest: str, limit: int) -> str:
+    """Зарезервировать место под приписку в пределах лимита UTF-16."""
+    tail = "\n\n" + CONTINUATION_NOTE
+    text = digest.rstrip().removesuffix(tail) + tail
+    if _utf16_units(text) <= limit:
+        return text
+    fitted = fit_by_lines(text, _utf16_units, limit, continuation=True)
+    if fitted is None:
+        raise ValueError("digest continuation does not fit")
+    return fitted
+
+
+def fit_by_lines(text: str, size_of, limit: int, *,
+                 continuation: bool = False) -> Optional[str]:
     """Наибольший префикс текста по строкам, влезающий в limit, с пометкой.
 
     Режем по строкам, а не по символам: строка здесь — заголовок, абзац или
     ссылка, и обрыв на полуслове дал бы обрубок вместо источника. Поиск
     двоичный — размер монотонен по числу строк. None означает, что не влезла
     даже первая строка: это отказ, а не пустой выпуск."""
+    tail = ""
+    if continuation:
+        tail = "\n\n" + CONTINUATION_NOTE
+        if not text.endswith(tail):
+            raise ValueError("digest continuation is missing")
+        text = text.removesuffix(tail).removesuffix(DIGEST_TRUNCATION_NOTE)
+
     lines = text.split("\n")
     low, high = 1, len(lines)
     best: Optional[str] = None
     while low <= high:
         middle = (low + high) // 2
-        candidate = "\n".join(lines[:middle]).rstrip() + DIGEST_TRUNCATION_NOTE
+        candidate = "\n".join(lines[:middle]).rstrip() + DIGEST_TRUNCATION_NOTE + tail
         if size_of(candidate) <= limit:
             best = candidate
             low = middle + 1

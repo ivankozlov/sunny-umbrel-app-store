@@ -15,6 +15,7 @@ from .contracts import (
     build_monitor_upload,
     canonical_digest_bytes,
     canonical_monitor_bytes,
+    content_hash,
     parse_utc,
     validate_digest_upload,
     validate_gate,
@@ -38,6 +39,7 @@ from .openrouter import (
 )
 from .prompting import (
     PROMPT_PREFIX_BYTES,
+    append_continuation,
     digest_skip_note,
     fit_by_lines,
     prepend_digest_note,
@@ -111,7 +113,7 @@ KEYGEN_TIMEOUT_S = 30
 # покрывает оба с запасом на запуск процессов.
 OPENROUTER_TIMEOUT_S = 450
 # A bounded number of prompts also bounds the paid work for one attempt.
-MAX_DAILY_DIGEST_BATCHES = 4
+MAX_DAILY_DIGEST_BATCHES = 8
 # Пометка в начале выпуска: Иван должен знать, что пересказ сделала не та
 # модель, что обычно, и почему.
 FALLBACK_DIGEST_NOTE = (
@@ -1964,12 +1966,44 @@ class Collector:
             raise ValueError("activation state must start at zero")
         return value
 
+    @staticmethod
+    def _continuation(digest_hash, floors, retry=None):
+        # Checksum the local metadata together with its exact wire artifact.
+        # Never infer permission to extend a window from model-generated text.
+        data = {"floors": floors}
+        if retry:
+            data["retry"] = retry
+        return {**data, "sha256": content_hash({"digest": digest_hash, **data})}
+
+    @classmethod
+    def _validate_continuation(cls, value, chat_ids):
+        item = value["continuation"]
+        if not isinstance(item, dict):
+            raise ValueError("invalid digest continuation")
+        floors = item.get("floors")
+        retry = item.get("retry", {}) if "chat_ranges" in value else {}
+        if (not isinstance(floors, dict) or not isinstance(retry, dict)
+                or not (floors or retry) or floors.keys() & retry.keys()
+                or not (floors.keys() | retry.keys()) <= {str(chat_id) for chat_id in chat_ids}
+                or item != cls._continuation(value["content_sha256"], floors, retry)):
+            raise ValueError("invalid digest continuation")
+        for stamp in (floors | retry).values():
+            floor = parse_utc(stamp, "digest continuation")
+            if floor.isoformat() != stamp or floor.date() >= date.fromisoformat(value["digest_date"]):
+                raise ValueError("invalid digest continuation boundary")
+
     def _read_pending(self, path: Any, stream: str) -> Optional[bytes]:
+        return self._pending_with_continuation(path, stream)[0]
+
+    def _pending_with_continuation(self, path, stream):
         if not path.exists():
-            return None
+            return None, None
+        # Local-only metadata shares the atomic write with the pending issue.
+        # The canonical upload itself is still subject to the original limit.
+        limit = MAX_UPLOAD_BYTES + (2048 if stream == "digest" else 0)
         with path.open("rb") as file:
-            raw = file.read(MAX_UPLOAD_BYTES + 1)
-        if len(raw) > MAX_UPLOAD_BYTES:
+            raw = file.read(limit + 1)
+        if len(raw) > limit:
             raise ValueError(f"pending {stream} upload exceeds hard limit")
         try:
             value = json.loads(raw.decode("utf-8"))
@@ -1977,6 +2011,13 @@ class Collector:
             raise ValueError(f"pending {stream} upload is invalid") from None
         if not isinstance(value, dict):
             raise ValueError(f"pending {stream} upload is invalid")
+        if stream == "digest" and "continuation" in value:
+            if canonical_json_bytes(value) + b"\n" != raw:
+                raise ValueError("pending digest upload bytes changed")
+            upload = {k: v for k, v in value.items() if k != "continuation"}
+            wire = canonical_digest_bytes(upload)
+            self._validate_continuation(value, [r["chat_id"] for r in upload["chat_ranges"]])
+            return wire, value["continuation"]
         canonical = (
             canonical_monitor_bytes(validate_monitor_upload(value))
             if stream == "monitor"
@@ -1984,7 +2025,7 @@ class Collector:
         )
         if canonical != raw:
             raise ValueError(f"pending {stream} upload bytes changed")
-        return raw
+        return raw, None
 
     def _apply_monitor_payload(
         self, state: Dict[str, Any], payload: Dict[str, Any],
@@ -2636,6 +2677,8 @@ class Collector:
                 "digest_date", "cursors"}
         if value.get("before_morning") is True:
             fields.add("before_morning")
+        if "continuation" in value:
+            fields.add("continuation")
         if set(value) != fields:
             raise ValueError("digest checkpoint has unexpected fields")
         if (value["schema"] != DIGEST_ACKNOWLEDGED_SCHEMA
@@ -2658,9 +2701,12 @@ class Collector:
                     or type(row["through_message_id"]) is not int
                     or row["through_message_id"] < 0):
                 raise ValueError("digest checkpoint cursor is invalid")
+        if "continuation" in value:
+            self._validate_continuation(value, chat_ids)
         return value
 
-    def _save_digest_ack(self, payload: Dict[str, Any], manual_limits=None) -> Dict[str, Any]:
+    def _save_digest_ack(self, payload: Dict[str, Any], manual_limits=None, *,
+                         continuation=None) -> Dict[str, Any]:
         validate_digest_upload(payload)
         before = (payload.get("manual") and
                   parse_utc(payload["cutoff_at"], "cutoff_at").astimezone(MOSCOW).hour < 8)
@@ -2677,6 +2723,9 @@ class Collector:
                 for row in payload["chat_ranges"]
             ],
         }
+        if continuation and continuation["floors"]:
+            checkpoint["continuation"] = self._continuation(
+                payload["content_sha256"], continuation["floors"])
         atomic_write_json(self.paths.acknowledged, checkpoint)
         if manual_limits is not None and payload.get("manual"):
             manual_limits.update({row["chat_id"]: row["through_message_id"]
@@ -2776,8 +2825,9 @@ class Collector:
         chats = settings["chats"]
         chat_ids = [row["chat_id"] for row in chats]
         acknowledged = self._load_digest_ack(source_id, chat_ids)
-        pending_raw = self._read_pending(self.paths.pending, "digest")
+        pending_raw, continuation = self._pending_with_continuation(self.paths.pending, "digest")
         pending_value = json.loads(pending_raw.decode("utf-8")) if pending_raw else None
+        retry_floors = {}
         stale_local_pending = self._verify_digest_chain(gate, chat_ids, acknowledged, pending_value)
         remote = self._digest_position(gate["digest"])
         if stale_local_pending:
@@ -2796,7 +2846,8 @@ class Collector:
                         revoked, source_id, chat_ids,
                         self._generated_at(gate, gate_received_mono),
                     )
-                    acknowledged = self._save_digest_ack(pending_value, manual_limits)
+                    acknowledged = self._save_digest_ack(
+                        pending_value, manual_limits, continuation=continuation)
                     safe_unlink(self.paths.pending)
                 if manual and pending_value.get("manual"):
                     return "confirmed_manual_digest", pending_value["total_message_count"]
@@ -2815,7 +2866,11 @@ class Collector:
                 if not same_plan and gate["digest"]["due"]:
                     # Preserve the old checkpoint until atomic replacement,
                     # including on a failed or empty manual attempt.
-                    pending_raw = None
+                    # The receiver accepted NONE of these ranges. Rebuild
+                    # from the original floors, but never advance to the
+                    # unconfirmed cursors or reuse the expired upload.
+                    if continuation:
+                        retry_floors = continuation["floors"] | continuation.get("retry", {})
                 elif not manual and pending_value.get("manual"):
                     return "pending_digest_not_due", 0
                 elif not same_plan:
@@ -2832,7 +2887,7 @@ class Collector:
                             revoked, source_id, chat_ids,
                             self._generated_at(gate, gate_received_mono),
                         )
-                        self._save_digest_ack(pending_value, manual_limits)
+                        self._save_digest_ack(pending_value, manual_limits, continuation=continuation)
                         safe_unlink(self.paths.pending)
                     return "uploaded_pending_digest", pending_value["total_message_count"]
         if not gate["digest"]["due"]:
@@ -2860,7 +2915,13 @@ class Collector:
         await self._ensure_openrouter_key(source_id)
 
         cutoff = parse_utc(gate["server_time"], "server_time")
-        not_before = cutoff - self._digest_lookback(gate, acknowledged)
+        default_floor = cutoff - self._digest_lookback(gate, acknowledged)
+        # Keep the absolute lower bound only for chats with unsubmitted
+        # messages. A later extension must not inherit another chat's window.
+        carried = retry_floors | (acknowledged or {}).get("continuation", {}).get("floors", {})
+        floors = {chat_id: (parse_utc(carried[str(chat_id)], "digest continuation")
+                            if str(chat_id) in carried else default_floor)
+                  for chat_id in chat_ids}
         # Равные доли сразу резервируют максимум межчатовых разделителей.
         # Иначе deferred-первая строка позже могла бы получить долю, которая
         # в точном общем prompt уже не помещается.
@@ -2880,6 +2941,7 @@ class Collector:
         budget_exhausted: List[tuple[int, Dict[str, Any], PeerSpec]] = []
         for chat, cursor in zip(chats, gate["digest"]["cursors"]):
             peer = PeerSpec.from_dict(chat["peer"])
+            not_before = floors[chat["chat_id"]]
             start = cursor["through_message_id"]
             await self._assert_active(
                 revoked, source_id, chat_ids,
@@ -3003,7 +3065,7 @@ class Collector:
                 refill = await self._bounded_external(
                     gateway.fetch(
                         session, peer, chat["chat_id"], before, cutoff,
-                        not_before_at=not_before, max_prompt_bytes=refill_budget,
+                        not_before_at=floors[chat["chat_id"]], max_prompt_bytes=refill_budget,
                         chat_title=chat["title"], prefix_messages=existing,
                         defer_oversized_first=(refill_budget < MAX_PROMPT_BYTES),
                     ),
@@ -3056,7 +3118,7 @@ class Collector:
                 fetched = await self._bounded_external(
                     gateway.fetch(
                         session, peer, chat["chat_id"], cursor, cutoff,
-                        not_before_at=not_before, max_prompt_bytes=current_size + share,
+                        not_before_at=floors[chat["chat_id"]], max_prompt_bytes=current_size + share,
                         chat_title=chat["title"], prefix_messages=prefix,
                         defer_oversized_first=(current_size + share < MAX_PROMPT_BYTES),
                     ),
@@ -3165,11 +3227,6 @@ class Collector:
                 note = FALLBACK_DIGEST_NOTE if len(parts) == 1 else (
                     f"[часть выпуска собрана запасной моделью {FALLBACK_MODEL_LABEL}]")
                 digest = prepend_digest_note(digest, note, MAX_DIGEST_CHARS)
-            if remaining_ranges:
-                digest = prepend_digest_note(digest, (
-                    "[Не все сообщения проанализированы. Достигнут лимит запросов. "
-                    "Следующий выпуск начнёт с оставшихся сообщений, доступных в окне.]"
-                ), MAX_DIGEST_CHARS)
         if skipped and total:
             digest = prepend_digest_note(
                 digest, digest_skip_note(skipped), MAX_DIGEST_CHARS)
@@ -3179,6 +3236,8 @@ class Collector:
             for row in ranges:
                 if row["chat_id"] in skipped_chats:
                     row["through_message_id"] = row["from_message_id_exclusive"]
+        if remaining_ranges:
+            digest = append_continuation(digest, MAX_DIGEST_CHARS)
         await self._assert_active(
             revoked, source_id, chat_ids,
             self._generated_at(gate, gate_received_mono),
@@ -3208,7 +3267,7 @@ class Collector:
                     digest=text, model=model_used,
                     generated_at=self._generated_at(gate, gate_received_mono),
                     **usage_kwargs,
-                ))))
+                ))), continuation=bool(remaining_ranges))
             payload = build_digest_upload(
                 source_id=source_id, gate=gate, chat_ranges=ranges,
                 digest=digest, model=model_used,
@@ -3216,28 +3275,46 @@ class Collector:
                 **usage_kwargs,
             )
             pending = canonical_digest_bytes(payload)
+        continuation = None
+        if remaining_ranges or retry_floors:
+            # Until receipt even an already analyzed chat must survive an
+            # expired plan. Only genuinely unfinished chats go into the ACK.
+            unfinished, retry = {}, {}
+            for index, row in enumerate(ranges):
+                chat_id = row["chat_id"]
+                if index in remaining_ranges:
+                    unfinished[str(chat_id)] = floors[chat_id].isoformat()
+                elif row["message_count"]:
+                    retry[str(chat_id)] = floors[chat_id].isoformat()
+            if unfinished or retry:
+                continuation = self._continuation(payload["content_sha256"], unfinished, retry)
         async with self.state_lock:
             self._assert_active_locked(
                 revoked, source_id, chat_ids,
                 self._generated_at(gate, gate_received_mono),
             )
-            atomic_write_bytes(self.paths.pending, pending, 0o600)
+            if continuation:
+                local = dict(payload, continuation=continuation)
+                self._validate_continuation(local, chat_ids)
+                atomic_write_json(self.paths.pending, local)
+            else:
+                atomic_write_bytes(self.paths.pending, pending, 0o600)
         await transport.upload_digest(pending, revoked)
         async with self.state_lock:
             self._assert_active_locked(
                 revoked, source_id, chat_ids,
                 self._generated_at(gate, gate_received_mono),
             )
-            self._save_digest_ack(payload, manual_limits)
+            self._save_digest_ack(payload, manual_limits, continuation=continuation)
             safe_unlink(self.paths.pending)
         self._last_attempt = None
         return "uploaded_digest", total
 
     @staticmethod
     def _fit_digest(digest: str, limit: int,
-                    size_of: Callable[[str], int]) -> str:
+                    size_of: Callable[[str], int], *, continuation=False) -> str:
         """Уложить выпуск в потолок приёмника, срезав хвост по строкам."""
-        fitted = fit_by_lines(digest, size_of, limit)
+        fitted = fit_by_lines(digest, size_of, limit, continuation=continuation)
         if fitted is None:
             raise RuntimeError("digest exceeds receiver max_upload_bytes")
         return fitted

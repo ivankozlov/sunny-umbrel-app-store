@@ -4936,10 +4936,8 @@ class TestBugDigestFairPromptBudget20260927(unittest.IsolatedAsyncioTestCase):
                 return True
 
             async def get_messages(self, peer, **kwargs):
-                if kwargs["offset_date"] < NOW:
-                    return []
-                chat_rows = rows[peer.telegram_chat_id()]
-                return [chat_rows[-1]] if chat_rows else []
+                return [row for row in rows[peer.telegram_chat_id()]
+                        if row.date <= kwargs["offset_date"]][-1:]
 
             def iter_messages(self, peer, **kwargs):
                 selected = [
@@ -5274,8 +5272,7 @@ class TestBugDigestFairPromptBudget20260927(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_daily_batch_limit_reports_and_preserves_unsubmitted_tail(self):
-        with tempfile.TemporaryDirectory() as temporary, patch(
-                "sunny_digest.guardian_engine.MAX_DAILY_DIGEST_BATCHES", 2):
+        with tempfile.TemporaryDirectory() as temporary:
             paths = make_paths(Path(temporary))
             seed_locked(paths, watch_phase="active")
             busy_id, other_busy_id = CHAT_IDS
@@ -5284,7 +5281,7 @@ class TestBugDigestFairPromptBudget20260927(unittest.IsolatedAsyncioTestCase):
                                 message=f"marker-{index} " + "x" * 1400,
                                 sender_id=7, sender=None, post_author=None,
                                 entities=[])
-                for index in range(1, 151)
+                for index in range(1, 301)
             ]
             second_rows = [SimpleNamespace(**{**vars(row), "peer_id": other_busy_id})
                            for row in rows]
@@ -5304,10 +5301,12 @@ class TestBugDigestFairPromptBudget20260927(unittest.IsolatedAsyncioTestCase):
             result = await collector.run_once()
 
             self.assertEqual(result["last_result"], "uploaded_digest")
-            self.assertEqual(len(digest_calls), 2)
+            self.assertEqual(len(digest_calls), 8)
             self.assertEqual({chat.title for chat in digest_calls[1][0]}, set(TITLES))
             payload = transport.digest_uploads[0]
-            self.assertIn("Не все сообщения проанализированы", payload["digest"])
+            self.assertNotIn("Достигнут лимит", payload["digest"])
+            self.assertTrue(payload["digest"].endswith("\n\nПродолжу в следующем выпуске."))
+            self.assertNotIn("continuation", payload)
             for index, title in enumerate(TITLES):
                 included = [message.message_id for call in digest_calls
                             for chat in call[0] if chat.title == title for message in chat.messages]

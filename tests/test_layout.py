@@ -12,6 +12,10 @@ from sunny_digest.layout import (  # noqa: E402
     short_date, validate_chat_display, validate_chat_display_row,
 )
 from sunny_digest.openrouter import NOTHING_NOTABLE, render_digest  # noqa: E402
+from sunny_digest.prompting import (  # noqa: E402
+    CONTINUATION_NOTE, DIGEST_TRUNCATION_NOTE, append_continuation,
+    fit_by_lines,
+)
 
 
 LAYOUT = DigestLayout(date(2026, 10, 6), (
@@ -448,6 +452,75 @@ class TestBugDigestMoreLinks20261008(unittest.TestCase):
             "more": [{"text": "Мелочь", "ref": 2}, "Строка"]}]}, SOURCES, layout=LAYOUT)
         self.assertIn("\nЕщё: Тема 5; Мелочь; Строка", text)
         self.assertNotIn("__", text)
+
+
+class TestBugDigestContinuation20261218(unittest.TestCase):
+    """#763: короткая приписка переживает оба потолка выпуска."""
+
+    @staticmethod
+    def utf16(value):
+        return len(value.encode("utf-16-le")) // 2
+
+    def test_append_continuation_uses_utf16_and_a_blank_line(self):
+        digest = "☀️ Заголовок\n😀 Важная тема"
+        limit = self.utf16(digest + "\n\n" + CONTINUATION_NOTE)
+
+        result = append_continuation(digest, limit)
+
+        self.assertEqual(result, digest + "\n\n" + CONTINUATION_NOTE)
+        self.assertLessEqual(self.utf16(result), limit)
+
+    def test_append_continuation_keeps_skip_headers_and_one_truncation_marker(self):
+        digest = "\n".join((
+            "[пропущено старше окна выпуска]",
+            "Клуб: диапазон ID 10–20",
+            "☀️ Чаты · пт, 18 дек",
+            "🏛 Клуб · 1",
+            "▸ Хвост, который уже не поместится",
+        ))
+        kept = "\n".join(digest.splitlines()[:2])
+        limit = self.utf16(
+            kept + DIGEST_TRUNCATION_NOTE + "\n\n" + CONTINUATION_NOTE)
+
+        result = append_continuation(digest, limit)
+
+        self.assertEqual(
+            result,
+            kept + DIGEST_TRUNCATION_NOTE + "\n\n" + CONTINUATION_NOTE,
+        )
+        self.assertEqual(result.count(DIGEST_TRUNCATION_NOTE.strip()), 1)
+
+    def test_byte_fit_keeps_existing_continuation_without_duplicate_marker(self):
+        digest = "\n".join((
+            "[пропущено старше окна выпуска]",
+            "Дом: диапазон ID 1–2",
+            "😀 Первая тема",
+            "😀 Вторая тема",
+        ))
+        with_continuation = append_continuation(digest, 1_000)
+        kept = "\n".join(digest.splitlines()[:2])
+        limit = len((
+            kept + DIGEST_TRUNCATION_NOTE + "\n\n" + CONTINUATION_NOTE
+        ).encode("utf-8"))
+
+        result = fit_by_lines(
+            with_continuation, lambda value: len(value.encode("utf-8")), limit,
+            continuation=True,
+        )
+
+        self.assertEqual(
+            result,
+            kept + DIGEST_TRUNCATION_NOTE + "\n\n" + CONTINUATION_NOTE,
+        )
+        self.assertEqual(result.count(DIGEST_TRUNCATION_NOTE.strip()), 1)
+
+    def test_existing_marker_is_not_duplicated_and_too_small_limit_is_rejected(self):
+        digest = "Заголовок" + DIGEST_TRUNCATION_NOTE
+        result = append_continuation(digest, 1_000)
+
+        self.assertEqual(result.count(DIGEST_TRUNCATION_NOTE.strip()), 1)
+        self.assertIsNone(fit_by_lines(
+            result, len, len(CONTINUATION_NOTE), continuation=True))
 
 
 class TestChatDisplayValidation20261006(unittest.TestCase):

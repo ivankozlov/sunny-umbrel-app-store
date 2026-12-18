@@ -236,8 +236,8 @@ Phase-A candidate; the enabling commit lives only in the Store repository.
   `0.2.13` removed the scan but keeps the `mentions` wire contracts so a rollback to
   `0.2.12` stays possible. An undelivered pending `mentions` artifact left by `0.2.12` is
   discarded without upload; one the receiver already accepted is only applied locally.
-- One daily OpenRouter call produces one combined Russian digest for all selected
-  chats. OpenRouter and the killable worker see only per-chat `participant-N` aliases;
+- One combined Russian digest covers all selected chats. Each issue uses up to
+  eight 96 KiB batches. OpenRouter and the killable worker see only per-chat `participant-N` aliases;
   the parent keeps sanitized display names in memory and locally restores only an
   unambiguous known alias in the final text. Unknown or ambiguous aliases stay
   pseudonymous. The accepted digest carries only numeric OpenRouter usage/cost fields
@@ -293,7 +293,9 @@ specific chats. Containment is enforced locally and fails closed:
   cancellation remain fail-closed and abort the whole tick;
 - every daily run derives each chat's lower boundary from authenticated receiver
   `server_time`, not the Umbrel wall clock: 72 hours, stretched over the days missed
-  since the last accepted issue. A chat's cursor is pulled up to that boundary and never
+  since the last accepted issue. If the previous issue hit its batch limit, each
+  unfinished chat keeps its original lower boundary until it catches up.
+  A chat's cursor is pulled up to that boundary and never
   moves back, so a chat added by extension — a zero cursor mid-chain — starts at the
   window instead of replaying its own history from the beginning;
 - when that pull skips unread messages of a live chat, the issue says so in its first
@@ -561,8 +563,11 @@ reports the remaining history and advances only through the processed range.
 The morning window, vault and collector wire `0.2.1` stay the same.
 
 Version `0.3.3` added owner-bound locked session recovery and on-demand issues.
-The disabled `0.3.4` candidate adds QR login to that recovery flow. The collector
-wire remains `0.2.1`.
+Version `0.3.4` added QR login to that recovery flow.
+The disabled `0.3.5` candidate raises the batch limit from four to eight. A
+partial issue ends with a short continuation note. Only unfinished chats retain
+their lower time bounds across restarts and retries. The bounds stay local to
+the guardian. The collector wire remains `0.2.1`.
 
 Never overwrite a version tag, use a mutable tag without its digest, or enable the
 app before both the repository and image are available through the explicitly approved
