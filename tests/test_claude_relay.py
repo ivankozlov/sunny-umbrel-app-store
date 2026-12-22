@@ -28,7 +28,8 @@ MARKER = "PRIVATE-RELAY-MARKER"
 # до итоговой строки.
 FAKE_RELAY = r'''
 import json, os, select, sys, time
-config = json.loads(os.environ["FAKE_RELAY"])
+with open(os.environ["FAKE_RELAY"]) as stream:
+    config = json.load(stream)
 record = {"argv": sys.argv[1:], "pid": os.getpid(), "early": None,
           "request": None, "eof_before_result": None}
 def save():
@@ -85,6 +86,21 @@ def refusal(code):
     return json.dumps({"schema": RESULT_SCHEMA, "ok": False, "code": code})
 
 
+# Linux ограничивает каждую строку argv и env при exec 32 страницами
+# (MAX_ARG_STRLEN, 128 КиБ с завершающим нулём), macOS — нет. 22.12.2026 ответ
+# больше 256 КиБ в env фейкового релея прошёл на Mac и уронил release gate GHCR
+# 0.3.7 на обеих Linux-платформах с E2BIG. Проверка здесь ловит то же на Mac.
+LINUX_MAX_ARG_STRLEN = 32 * 4096
+
+
+def assert_exec_strings_fit_linux(argv, env):
+    strings = [*argv, *(f"{key}={value}" for key, value in env.items())]
+    too_long = [len(os.fsencode(item)) + 1 for item in strings
+                if len(os.fsencode(item)) + 1 > LINUX_MAX_ARG_STRLEN]
+    if too_long:
+        raise AssertionError(f"exec string exceeds Linux MAX_ARG_STRLEN: {too_long}")
+
+
 class FakeRelay:
     def __init__(self, test, **config):
         directory = tempfile.TemporaryDirectory()
@@ -105,9 +121,13 @@ class FakeRelay:
         async def fake(program, *args, **kwargs):
             if program != "ssh":
                 raise AssertionError("relay must spawn ssh")
-            self.process = await spawn(
-                sys.executable, "-B", "-c", FAKE_RELAY, *args,
-                env={**os.environ, "FAKE_RELAY": json.dumps(self.config)}, **kwargs)
+            # Конфиг с ответом релея — файлом: ответ бывает больше 128 КиБ.
+            config = self.root / "relay-config.json"
+            config.write_text(json.dumps(self.config))
+            env = {**os.environ, "FAKE_RELAY": str(config)}
+            argv = (sys.executable, "-B", "-c", FAKE_RELAY, *args)
+            assert_exec_strings_fit_linux(argv, env)
+            self.process = await spawn(*argv, env=env, **kwargs)
             return self.process
 
         with patch("sunny_digest.claude_relay.asyncio.create_subprocess_exec",
