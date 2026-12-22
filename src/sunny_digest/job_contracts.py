@@ -6,15 +6,22 @@ import json
 import uuid
 from typing import Any
 
+from .claude_relay import SUBSCRIPTION_MODEL
 from .openrouter import OPUS_55_MODEL, FALLBACK_MODEL, sanitize_failure
 from .settings import _validate_host, normalize_known_host
 from .version import MAX_PROMPT_BYTES
 from .model_lease import validate_lease
 
 MAX_IPC_BYTES = 512 * 1024
-JOB_SCHEMA = "sunny.personal-chats.model-job.v1"
-RESULT_SCHEMA = "sunny.personal-chats.model-result.v1"
-MODELS = {OPUS_55_MODEL, FALLBACK_MODEL}
+# v2: job подписки Claude Max (0.3.7). Схемы живут только в памяти и в
+# сокете jobs, на диск не пишутся, поэтому миграции хранилища нет.
+JOB_SCHEMA = "sunny.personal-chats.model-job.v2"
+RESULT_SCHEMA = "sunny.personal-chats.model-result.v2"
+MODELS = {OPUS_55_MODEL, FALLBACK_MODEL, SUBSCRIPTION_MODEL}
+# Ключ OpenRouter не попадает на путь подписки: её job без api_key, а
+# OpenRouter-job без него невозможен.
+OPENROUTER_ACCESS = {"api_key", "tunnel_key", "known_hosts", "host", "port"}
+SUBSCRIPTION_ACCESS = {"tunnel_key", "known_hosts", "host", "port"}
 
 
 def strict_json(raw: bytes) -> dict:
@@ -61,9 +68,12 @@ def validate_job(value: Any) -> dict:
         raise ValueError("job bounds are invalid")
     validate_lease({key: value[key] for key in ("expires_mono", "expires_boot")})
     access = value["model_access"]
-    if not isinstance(access, dict) or set(access) != {"api_key", "tunnel_key", "known_hosts", "host", "port"}:
+    subscription = value["model"] == SUBSCRIPTION_MODEL
+    if not isinstance(access, dict) or set(access) != (
+            SUBSCRIPTION_ACCESS if subscription else OPENROUTER_ACCESS):
         raise ValueError("model access fields are invalid")
-    if not isinstance(access["api_key"], str) or not 16 <= len(access["api_key"]) <= 512:
+    if not subscription and (
+            not isinstance(access["api_key"], str) or not 16 <= len(access["api_key"]) <= 512):
         raise ValueError("model access key is invalid")
     _validate_host(access["host"])
     if type(access["port"]) is not int or not 1 <= access["port"] <= 65535:

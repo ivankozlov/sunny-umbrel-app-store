@@ -5493,3 +5493,242 @@ class TestBugDigestFairPromptBudget20260927(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(rendered), expected)
         self.assertLessEqual(len(rendered), MAX_PROMPT_BYTES)
+
+
+class TestBugSubscriptionAccounting20261221(unittest.IsolatedAsyncioTestCase):
+    """Учёт и статус выпуска, собранного по подписке Claude Max (0.3.7).
+
+    Решение Ивана 21.12.2026: порция может идти по подписке. У неё нет счёта
+    (cost и upstream_cost null), и это не «неизвестная цена»: в смешанный
+    день итог — сумма счетов OpenRouter-порций, а OpenRouter-порция без счёта
+    по-прежнему делает его неизвестным. Последний отказ подписки, как отказ
+    выпуска, переживает пустые тики и уходит при сбросе и успехе подписки."""
+
+    SUB = "claude-opus-5-5"
+    OPUS = "anthropic/claude-opus-5.5"
+
+    @staticmethod
+    def usage(cost, upstream_cost, prompt_tokens=60):
+        return {"prompt_tokens": prompt_tokens, "completion_tokens": 10,
+                "reasoning_tokens": None, "cost": cost, "upstream_cost": upstream_cost}
+
+    async def _batches(self, portion):
+        """Выпуск из нескольких порций; `portion(number)` — (model, usage)."""
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = make_paths(Path(temporary))
+            seed_locked(paths, watch_phase="active")
+            busy_id, quiet_id = CHAT_IDS
+            rows = [
+                SimpleNamespace(id=index, peer_id=busy_id, date=NOW,
+                                message=f"marker-{index} " + "x" * 1400,
+                                sender_id=index, post_author=None,
+                                sender=SimpleNamespace(first_name=f"Автор {index}"),
+                                entities=[])
+                for index in range(1, 151)
+            ]
+            gateway = TestBugDigestFairPromptBudget20260927._selector_gateway(
+                {busy_id: rows, quiet_id: []})
+            transport = FakeTransport(paths, gate(digest_due=True))
+            calls = []
+            collector = collector_for(paths, gateway, transport)
+
+            async def answer(chats, *_rest):
+                calls.append(chats)
+                model, usage = portion(len(calls))
+                return DigestText("Шапка", usage, model=model, answer={
+                    "chats": [{"chat": chats[0].title, "topics": []}]})
+
+            collector.digest_function = answer
+            result = await collector.run_once()
+            self.assertEqual(result["last_result"], "uploaded_digest")
+            self.assertGreater(len(calls), 2)
+            return transport.digest_uploads[0], len(calls)
+
+    async def test_single_subscription_portion_uploads_native_id_and_null_prices(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = make_paths(Path(temporary))
+            seed_locked(paths, watch_phase="active")
+            transport = FakeTransport(paths, gate(digest_due=True))
+            collector = collector_for(paths, FakeGateway(paths), transport)
+            usage = self.usage(None, None)
+
+            async def subscription(*_args):
+                return DigestText("Общий дайджест", usage, model=self.SUB)
+
+            collector.digest_function = subscription
+            result = await collector.run_once()
+            self.assertEqual(result["last_result"], "uploaded_digest")
+            payload = transport.digest_uploads[-1]
+            self.assertEqual(payload["model"], self.SUB)
+            self.assertEqual(payload["llm_usage"], usage)
+            self.assertNotIn("запасной моделью", payload["digest"])
+
+    async def test_mixed_day_costs_only_the_openrouter_portions(self):
+        payload, count = await self._batches(lambda number: (
+            (self.SUB, self.usage(None, None)) if number == 1
+            else (self.OPUS, self.usage(2, 0))))
+        self.assertEqual(payload["model"], "multiple")
+        self.assertEqual(payload["llm_usage"]["cost"], 2 * (count - 1))
+        self.assertEqual(payload["llm_usage"]["prompt_tokens"], 60 * count)
+
+    async def test_unpriced_openrouter_portion_still_makes_the_total_unknown(self):
+        payload, _count = await self._batches(lambda number: (
+            (self.SUB, self.usage(None, None)) if number == 1
+            else (self.OPUS, self.usage(None, None)) if number == 2
+            else (self.OPUS, self.usage(2, 0))))
+        self.assertEqual(payload["model"], "multiple")
+        self.assertIsNone(payload["llm_usage"]["cost"])
+
+    async def test_all_subscription_portions_have_no_bill(self):
+        payload, count = await self._batches(
+            lambda number: (self.SUB, self.usage(None, None)))
+        self.assertEqual(payload["model"], self.SUB)
+        self.assertIsNone(payload["llm_usage"]["cost"])
+        self.assertIsNone(payload["llm_usage"]["upstream_cost"])
+        self.assertEqual(payload["llm_usage"]["prompt_tokens"], 60 * count)
+
+    class SubscriptionDigest:
+        """Как RemoteDigest: счётчик попыток и последний отказ подписки."""
+
+        def __init__(self, outcome, attempted=True):
+            self.outcome, self.attempted = outcome, attempted
+            self.subscription_attempts = 0
+            self.last_subscription_failure = None
+
+        async def __call__(self, chats, model, *_rest):
+            if self.attempted:
+                self.subscription_attempts += 1
+                self.last_subscription_failure = self.outcome
+            return DigestText("Общий дайджест", None, model=model)
+
+    FAILURE = {"at": NOW.isoformat(), "label": "subscription_error:daily_limit"}
+
+    async def _issue(self, paths, digest, previous=None):
+        collector = collector_for(
+            paths, FakeGateway(paths), FakeTransport(paths, gate(digest_due=True)))
+        if previous is not None:
+            collector._write_status(last_subscription_failure=previous)
+        collector.digest_function = digest
+        return collector, await collector.run_once()
+
+    async def test_subscription_failure_survives_idle_ticks_and_restarts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = make_paths(Path(temporary))
+            seed_locked(paths, watch_phase="active")
+            collector, result = await self._issue(
+                paths, self.SubscriptionDigest(self.FAILURE))
+            self.assertEqual(result["last_result"], "uploaded_digest")
+            self.assertEqual(result["last_subscription_failure"], self.FAILURE)
+            idle = collector._write_status(
+                last_run_at=NOW.isoformat(), last_result="idle", last_error_type=None)
+            self.assertEqual(idle["last_subscription_failure"], self.FAILURE)
+            reread = await collector_for(
+                paths, FakeGateway(paths), FakeTransport(paths, gate())).public_status()
+            self.assertEqual(reread["last_subscription_failure"], self.FAILURE)
+
+    async def test_pass_without_a_subscription_attempt_keeps_the_previous_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = make_paths(Path(temporary))
+            seed_locked(paths, watch_phase="active")
+            _collector, result = await self._issue(
+                paths, self.SubscriptionDigest(None, attempted=False), self.FAILURE)
+            self.assertEqual(result["last_result"], "uploaded_digest")
+            self.assertEqual(result["last_subscription_failure"], self.FAILURE)
+
+    async def test_subscription_success_reset_and_revocation_clear_the_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = make_paths(Path(temporary))
+            seed_locked(paths, watch_phase="active")
+            _collector, result = await self._issue(
+                paths, self.SubscriptionDigest(None), self.FAILURE)
+            self.assertIsNone(result["last_subscription_failure"])
+            self.assertIsNone(read_json(paths.status)["last_subscription_failure"])
+        exits = {
+            "revoke_and_reset": lambda collector: collector.revoke_and_reset(),
+            "acknowledge_manual_revocation":
+                lambda collector: collector.acknowledge_manual_revocation(),
+        }
+        for name, finish in exits.items():
+            with self.subTest(exit=name), tempfile.TemporaryDirectory() as temporary:
+                paths = make_paths(Path(temporary))
+                seed_locked(paths, watch_phase="active")
+                collector, failed = await self._issue(
+                    paths, self.SubscriptionDigest(self.FAILURE))
+                self.assertEqual(failed["last_subscription_failure"], self.FAILURE)
+                if name == "acknowledge_manual_revocation":
+                    atomic_write_json(paths.revocation_warning, {
+                        "schema": "sunny.personal-chats.revocation-warning.v1",
+                        "warning": "TelegramLogoutUnconfirmed",
+                        "created_at": "2026-08-04T05:30:00Z",
+                    })
+                result = await finish(collector)
+                self.assertIsNone(result["last_subscription_failure"])
+                later = collector._write_status(last_result="idle", last_error_type=None)
+                self.assertIsNone(later["last_subscription_failure"])
+
+    async def test_subscription_route_follows_the_active_v2_consent(self):
+        from sunny_digest.settings import CONSENT_SCOPE_SUBSCRIPTION
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = make_paths(Path(temporary))
+            seed_locked(paths, watch_phase="active")
+            collector = collector_for(
+                paths, FakeGateway(paths), FakeTransport(paths, gate()))
+            self.assertIs((await collector.public_status())["subscription_route"], False)
+            settings = read_json(paths.settings)
+            settings["consent"]["scope"] = CONSENT_SCOPE_SUBSCRIPTION
+            atomic_write_json(paths.settings, settings)
+            self.assertIs((await collector.public_status())["subscription_route"], True)
+            collector.clock = lambda: NOW + timedelta(days=2)
+            self.assertIs((await collector.public_status())["subscription_route"], False)
+
+
+class TestBugConsentRouteRenewal20261221(unittest.IsolatedAsyncioTestCase):
+    """Продление согласия выбирает маршрут сводки (Umbrel 0.3.7).
+
+    Решение Ивана 21.12.2026: подписку Claude Max включает и выключает только
+    продление согласия. Прежний путь (ipc.dispatch, legacy-форма) остаётся V1,
+    а возврат на V1 оставляет settings, которые читает логика 0.3.6."""
+
+    async def test_renewal_writes_the_chosen_scope_and_legacy_stays_v1(self):
+        from sunny_digest.ipc import dispatch
+        from sunny_digest.settings import (
+            CONSENT_SCOPE, CONSENT_SCOPE_SUBSCRIPTION, subscription_consented)
+        expires = "2026-08-20T00:00:00Z"
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = make_paths(Path(temporary))
+            seed_locked(paths, watch_phase="active")
+            collector = collector_for(paths, FakeGateway(paths), FakeTransport(paths, gate()))
+            original = read_json(paths.settings)
+            await collector.renew_consent(expires, scope=CONSENT_SCOPE_SUBSCRIPTION)
+            renewed = read_json(paths.settings)
+            self.assertEqual(renewed["consent"]["scope"], CONSENT_SCOPE_SUBSCRIPTION)
+            self.assertEqual(renewed["consent"]["expires_at"], expires)
+            self.assertTrue(subscription_consented(renewed, NOW))
+            self.assertIs((await collector.public_status())["subscription_route"], True)
+
+            await dispatch(collector, {"command": "renew_consent", "data": expires})
+            legacy = read_json(paths.settings)
+            self.assertEqual(legacy["consent"]["scope"], CONSENT_SCOPE)
+            self.assertIs((await collector.public_status())["subscription_route"], False)
+
+            await collector.renew_consent(expires, scope=CONSENT_SCOPE_SUBSCRIPTION)
+            await collector.renew_consent(expires, scope=CONSENT_SCOPE)
+            back = read_json(paths.settings)
+            # Логика 0.3.6 принимает ровно буквальный V1 и тот же набор ключей.
+            self.assertEqual(back["consent"]["scope"],
+                             "selected-groups-daily-text-to-zdr-openrouter-native-mention-"
+                             "title-sender-link-snippet-300-durable-sunny-and-telegram-read-acks")
+            self.assertEqual(set(back), set(original))
+            self.assertEqual(set(back["consent"]), set(original["consent"]))
+
+    async def test_renewal_refuses_a_scope_outside_the_pair(self):
+        from sunny_digest.settings import CONSENT_SCOPE
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = make_paths(Path(temporary))
+            seed_locked(paths, watch_phase="active")
+            collector = collector_for(paths, FakeGateway(paths), FakeTransport(paths, gate()))
+            before = paths.settings.read_bytes()
+            for scope in (CONSENT_SCOPE + "-x", "subscription", None):
+                with self.subTest(scope=scope), self.assertRaisesRegex(ValueError, "scope"):
+                    await collector.renew_consent("2026-08-20T00:00:00Z", scope=scope)
+            self.assertEqual(paths.settings.read_bytes(), before)

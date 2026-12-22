@@ -756,6 +756,18 @@ def main() -> int:
                    "subscription HTTPS work must stay in a killable subprocess")
     checks.require("sunny_digest.vpn_subscription_worker" in vpn_subscription,
                    "subscription subprocess boundary is missing")
+    # 0.3.7: Claude Max subscription relay. The fixed ssh child carries only the
+    # prompt to a forced command; no forwarding, no OpenRouter key, no thread.
+    claude_relay = text(ROOT / "src/sunny_digest/claude_relay.py")
+    checks.require("asyncio.to_thread" not in claude_relay,
+                   "subscription relay work must stay in a killable subprocess")
+    checks.require('"ClearAllForwardings=yes"' in claude_relay
+                   and '"StrictHostKeyChecking=yes"' in claude_relay,
+                   "subscription relay must pin the host key and clear forwardings")
+    checks.require(not any(f'"{flag}"' in claude_relay for flag in ("-L", "-R", "-D")),
+                   "subscription relay must not open SSH forwardings")
+    checks.require("api_key" not in claude_relay,
+                   "subscription relay must never receive the OpenRouter key")
 
     try:
         markers = private_markers(require_deployment=args.release)

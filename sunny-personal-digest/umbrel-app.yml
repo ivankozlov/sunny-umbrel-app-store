@@ -1,14 +1,15 @@
 manifestVersion: 1
 id: sunny-personal-digest
-disabled: false
+disabled: true
 category: automation
 name: Sunny Personal Chats
-version: "0.3.6"
+version: "0.3.7"
 tagline: One daily digest and morning read receipts for selected chats
 description: >-
   Resolves message links for only the explicitly selected Telegram groups.
   During the daily 08:00–09:45 Moscow-time window the app
-  creates one combined digest through OpenRouter over a pinned SSH connection,
+  creates one combined digest through OpenRouter, or first through the owner's
+  Claude subscription via the Sunny server once the owner opts in, over a pinned SSH connection,
   then marks those groups read up to their latest message once, leaving mention
   badges in place. It checks the receiver every 5 minutes. Owner actions and
   pending monitoring work may also contact Telegram outside that window.
@@ -27,9 +28,10 @@ description: >-
   only after a public multi-architecture GHCR image has been published, verified,
   and pinned by immutable digest.
 releaseNotes: >-
-  Sunny now checks all pages of forum topics and verifies read receipts
-  for individual topics. If some remain unread, Sunny reports partial
-  completion and retries within the existing limits. Mention badges stay in place.
+  When you renew consent, you can now choose where the day's text goes:
+  ZDR OpenRouter only, or your Claude subscription first through the Sunny
+  server, with ZDR OpenRouter as the fallback. The status shows the chosen
+  route and the last subscription failure.
   Installation remains disabled pending Linux, HTTPS, owner-passkey and
   immutable multi-architecture release acceptance.
   The collector wire protocol remains 0.2.1.

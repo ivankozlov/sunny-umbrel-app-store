@@ -217,6 +217,55 @@ def _render_digest_failure(value: Any) -> str:
             f'{_escape(" · ".join(parts))}</dd>')
 
 
+def _render_subscription(status: Dict[str, Any]) -> str:
+    """Звено подписки Claude Max: включено ли и последний отказ — метка и время."""
+    state = "включена" if status.get("subscription_route") is True else "выключена"
+    value = status.get("last_subscription_failure")
+    failure = ""
+    if isinstance(value, dict):
+        label, at = value.get("label"), value.get("at")
+        if isinstance(label, str) and _FAILURE_LABEL.fullmatch(label):
+            at = (at[:25] if isinstance(at, str)
+                  and re.match(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", at) else "—")
+            failure = (f' · последний отказ <code>{_escape(at)}</code> '
+                       f'{_escape(label)}')
+    return f"\n  <dt>Подписка Claude</dt><dd>{state}{failure}</dd>"
+
+
+def _render_consent_renewal(status: Dict[str, Any], csrf: str,
+                            subscription_choice: bool) -> str:
+    """Продление согласия; с vault — ещё и выбор маршрута дневного текста.
+
+    Подписка Claude Max (0.3.7, решение Ивана 21.12.2026) — отдельный scope,
+    его подписывает passkey. Путь без vault продлевает только прежний scope."""
+    if not subscription_choice:
+        return f"""<details><summary>Продлить согласие для выбранных групп</summary>
+  <form method="post">{_hidden_csrf(csrf)}<input type="hidden" name="action" value="renew_consent">
+    <label>Новое окончание (ISO 8601, от 1 часа до 90 дней)<input name="consent_expires_at" placeholder="2026-10-01T00:00:00Z" required></label>
+    <label class="check"><input type="checkbox" name="confirm_renew" value="yes" required>Продлеваю тот же scope: дневной текст в ZDR OpenRouter, mention-фрагменты в Sunny и Telegram read-ACK только для уже зафиксированных групп.</label>
+    <button class="secondary" type="submit">Продлить согласие</button>
+  </form>
+</details>
+"""
+    # По умолчанию — текущий маршрут: продление не должно молча его менять.
+    subscription = status.get("subscription_route") is True
+    openrouter_checked = "" if subscription else " checked"
+    subscription_checked = " checked" if subscription else ""
+    return f"""<details><summary>Продлить согласие или сменить маршрут сводки</summary>
+  <form method="post">{_hidden_csrf(csrf)}<input type="hidden" name="action" value="renew_consent">
+    <label>Новое окончание (ISO 8601, от 1 часа до 90 дней)<input name="consent_expires_at" placeholder="2026-10-01T00:00:00Z" required></label>
+    <fieldset><legend>Куда уходит дневной текст для сводки</legend>
+      <label class="check"><input type="radio" name="consent_scope" value="openrouter" required{openrouter_checked}>Только OpenRouter с ZDR. Сервер Sunny текст не видит.</label>
+      <label class="check"><input type="radio" name="consent_scope" value="subscription" required{subscription_checked}>Сначала подписка Claude Max через сервер Sunny. Сервер видит текст во время обработки и не сохраняет его, но память может попасть в swap. Текст уходит в Anthropic без гарантии ZDR. При сбое — OpenRouter с ZDR.</label>
+    </fieldset>
+    <p class="muted">Перед откатом на версию ниже 0.3.7 выберите «Только OpenRouter»: прежние версии не читают согласие с подпиской.</p>
+    <label class="check"><input type="checkbox" name="confirm_renew" value="yes" required>Продлеваю согласие только для уже зафиксированных групп: дневной текст по выбранному маршруту, mention-фрагменты в Sunny и Telegram read-ACK.</label>
+    <button class="secondary" type="submit">Продлить согласие</button>
+  </form>
+</details>
+"""
+
+
 _KIND_LABELS = {"discussion": "обсуждение", "news": "новости"}
 
 
@@ -344,7 +393,8 @@ def _safe_failure_notice(status: Dict[str, Any], exc: Exception) -> str:
     return f"Операция не выполнена ({error_type})."
 
 
-def render_status(status: Dict[str, Any], csrf: str) -> str:
+def render_status(status: Dict[str, Any], csrf: str, *,
+                  subscription_choice: bool = False) -> str:
     phase = status.get("phase")
     if status.get("vpn_migration_required"):
         return """
@@ -486,6 +536,9 @@ Sunny Umbrel в Telegram → Settings → Devices, затем настройте
         display_forms = _render_chat_display(
             status.get("chats"), csrf, status.get("digest_rich"))
         failure_row = _render_digest_failure(status.get("last_digest_failure"))
+        subscription_row = (
+            _render_subscription(status) if subscription_choice else "")
+        renewal = _render_consent_renewal(status, csrf, subscription_choice)
         repair_state_value = status.get("vpn_repair_state")
         repair_state = (
             repair_state_value
@@ -535,7 +588,7 @@ Sunny Umbrel в Telegram → Settings → Devices, затем настройте
   <dt>Режим</dt><dd>Автоматический выпуск и пометка прочитанным в 08:00–09:45 МСК. Ручной выпуск по кнопке. Проверка связи с приёмником раз в 5 минут.</dd>
   <dt>Модель</dt><dd>{_escape(status.get("model") or "зафиксирована")}</dd>
   <dt>Receiver</dt><dd>{_escape(status.get("upload_target") or "зафиксирован")}</dd>
-  <dt>Согласие</dt><dd>{consent} · до {_escape(status.get("consent_expires_at") or "—")}</dd>
+  <dt>Согласие</dt><dd>{consent} · до {_escape(status.get("consent_expires_at") or "—")}</dd>{subscription_row}
   <dt>Pending monitor</dt><dd>{"да" if status.get("pending_monitor_upload") else "нет"}</dd>
   <dt>Pending digest</dt><dd>{"да" if status.get("pending_digest_upload") else "нет"}</dd>
   <dt>Ошибки peer</dt><dd>{_escape(status.get("failed_chat_count") or 0)}</dd>
@@ -568,14 +621,7 @@ Sunny Umbrel в Telegram → Settings → Devices, затем настройте
     <button class="secondary" type="submit">Проверить и заменить VPN</button>
   </form>
 </details>
-<details><summary>Продлить согласие для выбранных групп</summary>
-  <form method="post">{_hidden_csrf(csrf)}<input type="hidden" name="action" value="renew_consent">
-    <label>Новое окончание (ISO 8601, от 1 часа до 90 дней)<input name="consent_expires_at" placeholder="2026-10-01T00:00:00Z" required></label>
-    <label class="check"><input type="checkbox" name="confirm_renew" value="yes" required>Продлеваю тот же scope: дневной текст в ZDR OpenRouter, mention-фрагменты в Sunny и Telegram read-ACK только для уже зафиксированных групп.</label>
-    <button class="secondary" type="submit">Продлить согласие</button>
-  </form>
-</details>
-"""
+{renewal}"""
     return f"""
 <h2>Collector недоступен или остановлен</h2>
 <p class="muted">Интерфейс намеренно не показывает детали внутренних ошибок. Можно повторить запрос или выполнить полный сброс после проверки контейнера.</p>"""

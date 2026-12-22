@@ -7,14 +7,31 @@ import copy
 import time
 import uuid
 
+from .claude_relay import SUBSCRIPTION_MODEL
 from .contracts import validate_llm_usage
 from .job_contracts import JOB_SCHEMA, validate_job, validate_result
 from .model_lease import boottime, remaining_lease
 from .openrouter import (
-    DigestText, OpenRouterError, FALLBACK_MODEL, is_refusal,
+    DigestText, OpenRouterError, FALLBACK_MODEL, failure_label, is_refusal,
     _render_and_validate, NOTHING_NOTABLE,
 )
 from .prompting import render_digest_prompt
+from .storage import atomic_write_bytes
+
+# Звено подписки Claude Max (решение Ивана 21.12.2026) стоит первым, прежняя
+# цепочка OpenRouter → GLM — за ним без изменений. Пауза маршрута живёт в
+# экземпляре и снимается рестартом guardian: порции идут через 1–3 мин, и
+# при 300 с каждая вторая заново теряла бы до 180 с на заведомо мёртвом
+# звене. Пауза только на инфраструктурных отказах; отказ по содержанию,
+# length и ошибки структуры следующую порцию на подписке не запрещают.
+SUBSCRIPTION_PAUSE_S = 1800
+SUBSCRIPTION_PAUSE_DETAILS = frozenset({
+    "auth", "quota", "timeout", "unavailable", "transport", "disabled", "busy",
+    "daily_limit",
+})
+# Два бюджета job (235 с) с ожиданием reap ACK (10 с): после отказа подписки
+# резерву OpenRouter должно хватить окна и согласия.
+SUBSCRIPTION_MIN_REMAINING_S = 2 * (235 + 10)
 
 
 class JobBroker:
@@ -122,11 +139,61 @@ class JobBroker:
 class RemoteDigest:
     def __init__(self, guardian):
         self.guardian = guardian
+        self.subscription_paused_until = None
+        # Для статуса: {at, label} последнего отказа подписки или None после
+        # её успеха; счётчик попыток говорит движку, что итог надо записать.
+        self.last_subscription_failure = None
+        self.subscription_attempts = 0
+
+    def _subscription_allowed(self, before_fallback) -> bool:
+        g = self.guardian
+        # Без шлюза перед резервом подписку не пробуем вовсе: второй
+        # получатель текста обязан пройти ту же проверку окна и согласия.
+        if before_fallback is None:
+            return False
+        if (self.subscription_paused_until is not None
+                and g.jobs.clock() < self.subscription_paused_until):
+            return False
+        from .settings import load_settings, subscription_consented
+        if not subscription_consented(load_settings(g.engine.paths), g.engine.clock()):
+            return False
+        return g.model_seconds_left() >= SUBSCRIPTION_MIN_REMAINING_S
+
+    def _subscription_failed(self, failure) -> None:
+        g = self.guardian
+        if (failure.get("code") == "subscription_error"
+                and failure.get("detail") in SUBSCRIPTION_PAUSE_DETAILS):
+            self.subscription_paused_until = g.jobs.clock() + SUBSCRIPTION_PAUSE_S
+        self.last_subscription_failure = {
+            "at": g.engine.clock().isoformat(), "label": failure_label(failure)}
 
     async def __call__(self, chats, model, api_key, revoked, before_fallback=None, layout=None):
         if revoked.is_set():
             raise asyncio.CancelledError
         prompt = render_digest_prompt(chats)
+        if self._subscription_allowed(before_fallback):
+            self.subscription_attempts += 1
+            try:
+                result = await self.attempt(
+                    chats, prompt, SUBSCRIPTION_MODEL, None, revoked, layout)
+            except OpenRouterError as exc:
+                # Любой классифицированный отказ подписки ведёт в прежний
+                # Opus через OpenRouter, никогда прямо в GLM. Отмена,
+                # исключение before_fallback и прочие ошибки в резерв не ведут.
+                self._subscription_failed(exc.failure)
+                await before_fallback()
+            except BaseException:
+                # Ревью 21.12.2026: попытка уже засчитана, и без этой метки
+                # движок записал бы в статус прежний отказ (или None после
+                # вчерашнего успеха) как итог этого прохода. Паузы нет: это
+                # не отказ звена, а обрыв прохода целиком.
+                self.last_subscription_failure = {
+                    "at": self.guardian.engine.clock().isoformat(),
+                    "label": "subscription_error:interrupted"}
+                raise
+            else:
+                self.last_subscription_failure = None
+                return result
         try:
             return await self.attempt(chats, prompt, model, api_key, revoked, layout)
         except OpenRouterError as exc:
@@ -151,6 +218,14 @@ class RemoteDigest:
         budget = min(235, remaining)
         expires_mono = g.jobs.clock() + budget
         _, _, gate_mono, gate_boot = g._gate_pair
+        access = {
+            "tunnel_key": base64.b64encode(paths.openrouter_key.read_bytes()).decode("ascii"),
+            "known_hosts": paths.known_hosts.read_text("ascii"),
+            "host": settings["upload"]["host"], "port": settings["upload"]["port"],
+        }
+        if model != SUBSCRIPTION_MODEL:
+            # Ключ OpenRouter нужен только OpenRouter-звеньям.
+            access["api_key"] = api_key
         job = {
             "schema": JOB_SCHEMA, "job_id": str(uuid.uuid4()),
             "security_epoch": snapshot["security_epoch"], "model": model,
@@ -159,12 +234,11 @@ class RemoteDigest:
             # Anchor both clocks to the receiver gate, not to job creation:
             # a suspend between the policy check and issuance must not renew it.
             "expires_boot": expires_mono + (gate_boot - gate_mono),
-            "model_access": {
-                "api_key": api_key, "tunnel_key": base64.b64encode(paths.openrouter_key.read_bytes()).decode("ascii"),
-                "known_hosts": paths.known_hosts.read_text("ascii"),
-                "host": settings["upload"]["host"], "port": settings["upload"]["port"],
-            },
+            "model_access": access,
         }
+        # До трёх звеньев по 245 с на порцию дольше 900 с healthcheck'а
+        # guardian: heartbeat — перед каждой попыткой, а не только в status.
+        atomic_write_bytes(g.paths.runtime_dir / "guardian-heartbeat", b"ok\n")
         result = await g.jobs.request(job)
         if (g.vault.snapshot["security_epoch"] != snapshot["security_epoch"]
                 or revoked.is_set() or g.model_seconds_left() <= 0):

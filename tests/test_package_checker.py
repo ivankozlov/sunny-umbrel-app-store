@@ -636,5 +636,57 @@ MIHOMO_SOCKS_PORT = 7891
         parent = self.parent + "\nawait asyncio.to_thread(run_probe)\n"
         self.assertFalse(self.guard(parent=parent)["no_thread_or_direct"])
 
+
+class TestBugSubscriptionRelayPackage20261221(unittest.TestCase):
+    """Пакетные guards клиента релея подписки Claude Max (Umbrel 0.3.7).
+
+    Решение Ивана 21.12.2026: подписка идёт через релей DO по ssh с
+    forced command. Клиент обязан остаться killable-подпроцессом без потоков,
+    с закреплённым ключом хоста, без проброса портов и без ключа OpenRouter."""
+
+    CASES = {
+        "await asyncio.to_thread(run)\n": "subscription relay work must stay in a killable subprocess",
+        'FORWARD = "-L"\n': "subscription relay must not open SSH forwardings",
+        'FORWARD = "-R"\n': "subscription relay must not open SSH forwardings",
+        'FORWARD = "-D"\n': "subscription relay must not open SSH forwardings",
+        'KEY = job["model_access"].get("api_key")\n': "subscription relay must never receive the OpenRouter key",
+    }
+
+    def run_checker(self, mutate):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "umbrel"
+            shutil.copytree(ROOT, root, symlinks=True,
+                            ignore=shutil.ignore_patterns("__pycache__", "tests"))
+            relay = root / "src/sunny_digest/claude_relay.py"
+            relay.write_text(mutate(relay.read_text(encoding="utf-8")), encoding="utf-8")
+            errors = io.StringIO()
+            with mock.patch.object(check_package, "ROOT", root), \
+                    mock.patch.object(check_package, "APP", root / "sunny-personal-digest"), \
+                    mock.patch.object(check_package.subprocess, "run",
+                                      return_value=SimpleNamespace(returncode=0)), \
+                    mock.patch.object(sys, "argv", ["check_package.py"]), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(errors):
+                code = check_package.main()
+            return code, errors.getvalue()
+
+    def test_actual_relay_client_passes(self):
+        self.assertEqual(self.run_checker(lambda source: source), (0, ""))
+
+    def test_each_weakening_is_refused(self):
+        for line, message in self.CASES.items():
+            with self.subTest(line=line):
+                code, errors = self.run_checker(lambda source: source + line)
+                self.assertEqual(code, 1)
+                self.assertEqual(errors, f"ERROR: {message}\n")
+        for option in ("ClearAllForwardings=yes", "StrictHostKeyChecking=yes"):
+            with self.subTest(option=option):
+                code, errors = self.run_checker(
+                    lambda source: source.replace(f'"{option}"', '"LogLevel=ERROR"'))
+                self.assertEqual(code, 1)
+                self.assertEqual(errors, "ERROR: subscription relay must pin the host key "
+                                         "and clear forwardings\n")
+
+
 if __name__ == "__main__":
     unittest.main()

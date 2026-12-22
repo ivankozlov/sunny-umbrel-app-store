@@ -99,6 +99,18 @@ backups together with their atomic temporary files. Local acknowledged checkpoin
 contain only metadata and prevent a rolled-back receiver from causing old messages
 to be scanned or delivered again.
 
+Since `0.3.7` the owner may opt in to a Claude Max subscription route by renewing
+consent with the passkey; the signed operation carries the chosen scope. The model
+role then sends the prompt with the same pinned tunnel key to a forced-command
+relay on the Sunny server (`chats-claude-v1`). That job carries no OpenRouter
+key, the ssh child clears every forwarding and accepts only the pinned host key.
+The relay keeps the text in memory and passes it to Anthropic under the owner's
+subscription without a zero-retention guarantee. Every classified relay failure
+passes the receiver-window and consent check again and falls back to ZDR
+OpenRouter; cancellation or a failed check never does. Renewing with "OpenRouter
+only" restores the previous scope; do that before a rollback, because `0.3.6`
+rejects the subscription scope.
+
 Every OpenRouter request forces `provider.zdr=true` and
 `provider.data_collection=deny`; a dedicated key, a small spend limit, disabled
 account logging/opt-in training, and narrow model/provider policy remain required

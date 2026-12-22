@@ -1429,7 +1429,9 @@ class TestBugOpusWorkerTimeout20261004(unittest.IsolatedAsyncioTestCase):
 
         self.assertGreaterEqual(WORKER_TIMEOUT_S, 200)
         self.assertLess(HTTP_TIMEOUT_S, WORKER_TIMEOUT_S)
-        self.assertGreater(OPENROUTER_TIMEOUT_S, 2 * WORKER_TIMEOUT_S)
+        # С 0.3.7 на порцию до трёх звеньев (подписка, Opus, GLM), каждый
+        # job — до 235 с бюджета плюс 10 с ожидания reap ACK в JobBroker.
+        self.assertGreaterEqual(OPENROUTER_TIMEOUT_S, 3 * (235 + 10))
 
     def test_request_uses_the_http_timeout(self):
         with patch("urllib.request.OpenerDirector.open", return_value=FakeResponse(
@@ -1674,6 +1676,285 @@ class TestBugMaterialReview20261005(unittest.TestCase):
         same = render_digest(answer, {1: "https://t.me/c/1/10"},
                              material_urls={1: ["https://a.example/x"]})
         self.assertIn("+1 ссылка — в сообщении", same)
+
+
+class ChainBroker:
+    """Фейковый JobBroker: настоящая проверка job, сценарий ответов, журнал."""
+
+    def __init__(self, test, runtime, trace, outcomes):
+        self.test, self.runtime, self.trace = test, runtime, trace
+        self.outcomes = list(outcomes)
+        self.now = 1000.0
+        self.clock = lambda: self.now
+
+    async def request(self, job):
+        from sunny_digest.job_contracts import RESULT_SCHEMA, validate_job
+        validate_job(job)
+        heartbeat = self.runtime / "guardian-heartbeat"
+        self.trace.append(("job", job["model"], "api_key" in job["model_access"],
+                           heartbeat.exists()))
+        # Каждая попытка обязана записать heartbeat заново.
+        heartbeat.unlink(missing_ok=True)
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, BaseException) or (
+                isinstance(outcome, type) and issubclass(outcome, BaseException)):
+            raise outcome
+        if callable(outcome):
+            outcome = outcome()
+        result = {"schema": RESULT_SCHEMA, "job_id": job["job_id"],
+                  "security_epoch": job["security_epoch"], "model": job["model"]}
+        if "code" in outcome:
+            result.update(outcome="error", failure=outcome)
+        else:
+            result.update(outcome="ok", response=outcome)
+        return result
+
+
+class TestBugSubscriptionChain20261221(unittest.IsolatedAsyncioTestCase):
+    """Подписка Claude Max — первое звено цепочки порции (Umbrel 0.3.7).
+
+    Решение Ивана 21.12.2026: при согласии V2 порция сначала идёт по подписке
+    через релей DO. Любой её классифицированный отказ проходит шлюз
+    `before_fallback` ровно раз и ведёт в прежний Opus через OpenRouter с
+    ключом и ZDR, а GLM остаётся только для отказа самого Opus. Отмена и
+    отказ шлюза в резерв не ведут, а при V1 поведение равно 0.3.6."""
+
+    CHATS = TestBugDigestLinksProductionPath20260818.CHATS
+    ANSWER = TestBugOpusRefusalFallback20261003.ANSWER
+    OPUS = "anthropic/claude-opus-5.5"
+    USAGE = {"prompt_tokens": 100, "completion_tokens": 20, "reasoning_tokens": None,
+             "cost": None, "upstream_cost": None}
+    OPUS_REFUSAL = TestBugOpusRefusalFallback20261003.REFUSAL
+
+    def setUp(self):
+        import base64
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from tests.test_job_contracts import job
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.runtime = Path(directory.name)
+        self.trace = []
+        known_hosts = job()["model_access"]["known_hosts"]
+        self.engine_paths = SimpleNamespace(
+            openrouter_key=SimpleNamespace(read_bytes=lambda: b"synthetic-key" * 10),
+            known_hosts=SimpleNamespace(read_text=lambda *_: known_hosts))
+        self.remaining = 600
+        self.base64 = base64
+        self.namespace = SimpleNamespace
+
+    def guardian(self, outcomes):
+        broker = ChainBroker(self, self.runtime, self.trace, outcomes)
+        return self.namespace(
+            engine=self.namespace(paths=self.engine_paths, clock=lambda: NOW),
+            paths=self.namespace(runtime_dir=self.runtime), jobs=broker,
+            vault=self.namespace(snapshot={"security_epoch": 3}),
+            model_seconds_left=lambda: self.remaining,
+            _gate_pair=(None, None, 1000.0, 2000.0))
+
+    def settings(self, subscription=True, expires=timedelta(days=1)):
+        from sunny_digest.settings import CONSENT_SCOPE, CONSENT_SCOPE_SUBSCRIPTION
+        return {"upload": {"host": "receiver.example", "port": 22, "user": "root"},
+                "consent": {
+                    "scope": CONSENT_SCOPE_SUBSCRIPTION if subscription else CONSENT_SCOPE,
+                    "granted_at": (NOW - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+                    "expires_at": (NOW + expires).isoformat().replace("+00:00", "Z")}}
+
+    def ok(self, answer=None):
+        return {"answer": answer or self.ANSWER, "usage": dict(self.USAGE), "meta": {}}
+
+    async def gate(self):
+        self.trace.append(("gate",))
+
+    async def call(self, digest, *, settings=None, before_fallback=True, revoked=None):
+        with patch("sunny_digest.settings.load_settings",
+                   return_value=settings or self.settings()):
+            return await digest(
+                self.CHATS, self.OPUS, "synthetic-model-key", revoked or asyncio.Event(),
+                self.gate if before_fallback is True else before_fallback, None)
+
+    def models(self):
+        return [row[1:3] for row in self.trace if row[0] == "job"]
+
+    async def test_v2_success_is_one_subscription_job_without_openrouter_key(self):
+        from sunny_digest.claude_relay import SUBSCRIPTION_MODEL
+        from sunny_digest.guardian_jobs import RemoteDigest
+        digest = RemoteDigest(self.guardian([self.ok()]))
+        result = await self.call(digest)
+        self.assertEqual(self.trace, [("job", SUBSCRIPTION_MODEL, False, True)])
+        self.assertEqual(result.model, SUBSCRIPTION_MODEL)
+        self.assertEqual(result.llm_usage, self.USAGE)
+        self.assertIn("Итог", result)
+        self.assertFalse(result.fallback_after_refusal)
+        self.assertIsNone(digest.last_subscription_failure)
+        self.assertEqual(digest.subscription_attempts, 1)
+
+    async def test_every_subscription_failure_gates_once_then_uses_openrouter_opus(self):
+        from sunny_digest.claude_relay import RELAY_CODES, SUBSCRIPTION_MODEL
+        from sunny_digest.guardian_jobs import RemoteDigest
+        failures = [{"code": "subscription_error", "detail": detail}
+                    for detail in sorted(RELAY_CODES | {
+                        "transport", "timeout", "length", "content_not_json",
+                        "unclassified", "request_too_large"})]
+        failures += [{"code": "response_too_large"}, {"code": "worker_failed"}]
+        structural = {
+            "structure_invalid": self.ok({"chats": "не список"}),
+            "content_not_json:empty_recovered": {
+                "answer": {"chats": []}, "usage": dict(self.USAGE), "meta": {"recovered": True}},
+            "usage_invalid": {"answer": self.ANSWER, "usage": {"cost": None}, "meta": {}},
+        }
+        cases = [(failure, failure) for failure in failures]
+        cases += [(name, outcome) for name, outcome in structural.items()]
+        for name, first in cases:
+            with self.subTest(failure=name):
+                self.trace.clear()
+                digest = RemoteDigest(self.guardian([first, self.ok()]))
+                result = await self.call(digest)
+                self.assertEqual(self.models(), [(SUBSCRIPTION_MODEL, False), (self.OPUS, True)])
+                self.assertEqual(len(self.trace), 3)
+                self.assertEqual(self.trace[1], ("gate",))
+                self.assertEqual(result.model, self.OPUS)
+                self.assertFalse(result.fallback_after_refusal)
+                self.assertEqual(digest.last_subscription_failure["at"], NOW.isoformat())
+                self.assertTrue(digest.last_subscription_failure["label"])
+
+    async def test_subscription_refusal_is_retried_on_opus_never_straight_on_glm(self):
+        from sunny_digest.claude_relay import SUBSCRIPTION_MODEL
+        from sunny_digest.guardian_jobs import RemoteDigest
+        digest = RemoteDigest(self.guardian([
+            {"code": "subscription_error", "detail": "refusal"}, self.ok()]))
+        await self.call(digest)
+        self.assertEqual(self.models(), [(SUBSCRIPTION_MODEL, False), (self.OPUS, True)])
+        self.assertNotIn(FALLBACK_MODEL, [model for model, _ in self.models()])
+        self.assertEqual(digest.last_subscription_failure["label"],
+                         "subscription_error:refusal")
+
+    async def test_opus_refusal_after_subscription_failure_gates_again_then_glm(self):
+        from sunny_digest.claude_relay import SUBSCRIPTION_MODEL
+        from sunny_digest.guardian_jobs import RemoteDigest
+        digest = RemoteDigest(self.guardian([
+            {"code": "subscription_error", "detail": "busy"}, self.OPUS_REFUSAL, self.ok()]))
+        result = await self.call(digest)
+        self.assertEqual([row[:3] for row in self.trace], [
+            ("job", SUBSCRIPTION_MODEL, False), ("gate",), ("job", self.OPUS, True),
+            ("gate",), ("job", FALLBACK_MODEL, True)])
+        self.assertEqual(result.model, FALLBACK_MODEL)
+        self.assertTrue(result.fallback_after_refusal)
+
+    async def test_cancellation_and_foreign_errors_never_reach_openrouter(self):
+        from sunny_digest.claude_relay import SUBSCRIPTION_MODEL
+        from sunny_digest.guardian_jobs import RemoteDigest
+        revoked = asyncio.Event()
+
+        def revoke_then_fail():
+            revoked.set()
+            return {"code": "subscription_error", "detail": "timeout"}
+
+        cases = (
+            (asyncio.CancelledError, asyncio.CancelledError, None),
+            (revoke_then_fail, asyncio.CancelledError, revoked),
+            (asyncio.TimeoutError, asyncio.TimeoutError, None),
+        )
+        for outcome, expected, event in cases:
+            with self.subTest(expected=expected.__name__, revoked=event is not None):
+                self.trace.clear()
+                digest = RemoteDigest(self.guardian([outcome, self.ok()]))
+                # Вчерашний отказ: ревью 21.12.2026 — без своей метки оборванная
+                # попытка оставила бы его в статусе как итог этого прохода.
+                digest.last_subscription_failure = {
+                    "at": "2026-12-20T05:01:00+00:00", "label": "subscription_error:quota"}
+                with self.assertRaises(expected):
+                    await self.call(digest, revoked=event)
+                self.assertEqual(self.models(), [(SUBSCRIPTION_MODEL, False)])
+                self.assertNotIn(("gate",), self.trace)
+                self.assertEqual(digest.subscription_attempts, 1)
+                self.assertEqual(digest.last_subscription_failure, {
+                    "at": NOW.isoformat(), "label": "subscription_error:interrupted"})
+                self.assertIsNone(digest.subscription_paused_until)
+
+    async def test_failed_gate_after_subscription_failure_issues_no_openrouter_job(self):
+        from sunny_digest.claude_relay import SUBSCRIPTION_MODEL
+        from sunny_digest.guardian_jobs import RemoteDigest
+
+        async def expired():
+            self.trace.append(("gate",))
+            raise RuntimeError("digest fallback exceeded receiver window")
+
+        digest = RemoteDigest(self.guardian([
+            {"code": "subscription_error", "detail": "unavailable"}, self.ok()]))
+        with self.assertRaisesRegex(RuntimeError, "receiver window"):
+            await self.call(digest, before_fallback=expired)
+        self.assertEqual([row[:3] for row in self.trace],
+                         [("job", SUBSCRIPTION_MODEL, False), ("gate",)])
+
+    async def test_infrastructure_failure_pauses_the_route_and_content_failure_does_not(self):
+        from sunny_digest.claude_relay import SUBSCRIPTION_MODEL
+        from sunny_digest.guardian_jobs import SUBSCRIPTION_PAUSE_S, RemoteDigest
+        self.assertEqual(SUBSCRIPTION_PAUSE_S, 1800)
+        digest = RemoteDigest(self.guardian([
+            {"code": "subscription_error", "detail": "quota"}, self.ok(),
+            self.ok(), self.ok()]))
+        await self.call(digest)
+        digest.guardian.jobs.now += SUBSCRIPTION_PAUSE_S - 1
+        self.trace.clear()
+        await self.call(digest)
+        self.assertEqual(self.models(), [(self.OPUS, True)])
+        digest.guardian.jobs.now += 1
+        self.trace.clear()
+        await self.call(digest)
+        self.assertEqual(self.models(), [(SUBSCRIPTION_MODEL, False)])
+        self.assertIsNone(digest.last_subscription_failure)
+
+        for detail in ("refusal", "length", "invalid_response"):
+            with self.subTest(detail=detail):
+                digest = RemoteDigest(self.guardian([
+                    {"code": "subscription_error", "detail": detail}, self.ok(), self.ok()]))
+                await self.call(digest)
+                self.trace.clear()
+                await self.call(digest)
+                self.assertEqual(self.models(), [(SUBSCRIPTION_MODEL, False)])
+
+    async def test_v1_consent_keeps_the_0_3_6_chain(self):
+        """Главный регресс: без согласия V2 ни одного job подписки."""
+        from sunny_digest.guardian_jobs import RemoteDigest
+        for settings in (self.settings(subscription=False),
+                         self.settings(expires=timedelta(seconds=-1))):
+            self.trace.clear()
+            digest = RemoteDigest(self.guardian([self.ok()]))
+            result = await self.call(digest, settings=settings)
+            self.assertEqual(self.models(), [(self.OPUS, True)])
+            self.assertEqual(result.model, self.OPUS)
+            self.assertEqual(digest.subscription_attempts, 0)
+        self.trace.clear()
+        digest = RemoteDigest(self.guardian([self.OPUS_REFUSAL, self.ok()]))
+        result = await self.call(digest, settings=self.settings(subscription=False))
+        self.assertEqual([row[:3] for row in self.trace], [
+            ("job", self.OPUS, True), ("gate",), ("job", FALLBACK_MODEL, True)])
+        self.assertTrue(result.fallback_after_refusal)
+
+    async def test_subscription_is_skipped_without_room_for_the_fallback_or_a_gate(self):
+        from sunny_digest.claude_relay import SUBSCRIPTION_MODEL
+        from sunny_digest.guardian_jobs import RemoteDigest
+        for remaining, first in ((489, self.OPUS), (490, SUBSCRIPTION_MODEL)):
+            with self.subTest(remaining=remaining):
+                self.trace.clear()
+                self.remaining = remaining
+                await self.call(RemoteDigest(self.guardian([self.ok()])))
+                self.assertEqual(self.models()[0][0], first)
+        self.trace.clear()
+        self.remaining = 600
+        await self.call(RemoteDigest(self.guardian([self.ok()])), before_fallback=None)
+        self.assertEqual(self.models(), [(self.OPUS, True)])
+
+    async def test_guardian_heartbeat_is_written_before_every_attempt(self):
+        from sunny_digest.guardian_jobs import RemoteDigest
+        digest = RemoteDigest(self.guardian([
+            {"code": "subscription_error", "detail": "busy"}, self.OPUS_REFUSAL, self.ok()]))
+        await self.call(digest)
+        jobs = [row for row in self.trace if row[0] == "job"]
+        self.assertEqual(len(jobs), 3)
+        self.assertTrue(all(row[3] for row in jobs), jobs)
 
 
 if __name__ == "__main__":

@@ -95,6 +95,10 @@ FAILURE_CODES = frozenset({
     "worker_request_too_large", "worker_pipes", "worker_timeout",
     "worker_failed", "worker_response_invalid", "usage_invalid",
     "unclassified",
+    # Любой отказ звена подписки Claude Max (claude_relay.py), уточнение —
+    # в `detail`. Отдельный код держит `is_refusal` слепым к нему: отказ
+    # подписки идёт в OpenRouter Opus, а не сразу в GLM.
+    "subscription_error",
 })
 _FAILURE_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,31}\Z")
 _FAILURE_DETAIL = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}\Z")

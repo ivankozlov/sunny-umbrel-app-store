@@ -9,6 +9,7 @@ from pathlib import Path
 from sunny_digest.models import DialogCandidate, PeerSpec, validate_chat_title
 from sunny_digest.settings import (
     CONSENT_SCOPE,
+    CONSENT_SCOPE_SUBSCRIPTION,
     LEGACY_OPUS_48_MODEL,
     OPUS_55_MODEL,
     SETTINGS_SCHEMA,
@@ -16,6 +17,7 @@ from sunny_digest.settings import (
     load_settings,
     migrate_opus_48_model,
     normalize_known_host,
+    subscription_consented,
     validate_configure,
 )
 from sunny_digest.storage import Paths, atomic_write_bytes, atomic_write_json
@@ -157,6 +159,74 @@ class TestBugConsentInterval20260810(unittest.TestCase):
             })
             with self.assertRaisesRegex(ValueError, "consent interval"):
                 load_settings(paths)
+
+
+class TestBugConsentSubscriptionScope20261221(unittest.TestCase):
+    """Подписка Claude Max включается только отдельным scope согласия.
+
+    Решение Ивана 21.12.2026: текст дня может идти через сервер Sunny на DO в
+    Anthropic, но только по явному согласию с новым scope (V2). V1 называет
+    zdr-openrouter и сверяется строгим равенством, его не правят тихо: 0.3.6
+    читает только его, поэтому перед откатом согласие возвращают на V1."""
+
+    V1_LITERAL = (
+        "selected-groups-daily-text-to-zdr-openrouter-native-mention-title-sender-"
+        "link-snippet-300-durable-sunny-and-telegram-read-acks")
+
+    def _paths(self, root):
+        paths = Paths(root / "config", root / "private", root / "runtime",
+                      root / "runtime" / "control.sock")
+        paths.ensure()
+        return paths
+
+    def _write(self, paths, scope):
+        atomic_write_json(paths.settings, {
+            "schema": SETTINGS_SCHEMA, "phase": "configured", "chat_locked": False,
+            "openrouter_model": OPUS_55_MODEL,
+            "upload": {"host": "receiver.example", "port": 22, "user": "root"},
+            "consent": {
+                "scope": scope,
+                "granted_at": NOW.isoformat().replace("+00:00", "Z"),
+                "expires_at": (NOW + timedelta(days=1)).isoformat().replace("+00:00", "Z"),
+            },
+        })
+
+    def test_v1_is_unchanged_and_v2_names_the_new_recipient(self):
+        self.assertEqual(CONSENT_SCOPE, self.V1_LITERAL)
+        self.assertEqual(CONSENT_SCOPE_SUBSCRIPTION, self.V1_LITERAL.replace(
+            "zdr-openrouter", "claude-max-via-sunny-do-then-zdr-openrouter"))
+        self.assertNotEqual(CONSENT_SCOPE_SUBSCRIPTION, CONSENT_SCOPE)
+
+    def test_setup_still_grants_only_the_openrouter_scope(self):
+        settings, *_ = validate_configure(configure(), NOW)
+        self.assertEqual(settings["consent"]["scope"], self.V1_LITERAL)
+        self.assertFalse(subscription_consented(settings, NOW))
+
+    def test_both_scopes_load_and_a_third_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = self._paths(Path(temporary))
+            for scope in (CONSENT_SCOPE, CONSENT_SCOPE_SUBSCRIPTION):
+                self._write(paths, scope)
+                self.assertEqual(load_settings(paths)["consent"]["scope"], scope)
+            for scope in (CONSENT_SCOPE_SUBSCRIPTION + "-extra",
+                          CONSENT_SCOPE.replace("zdr-openrouter", "claude-max"), ""):
+                self._write(paths, scope)
+                with self.subTest(scope=scope[:40]), self.assertRaises(ValueError):
+                    load_settings(paths)
+
+    def test_subscription_requires_active_v2_consent(self):
+        def settings(scope, hours=1):
+            return {"consent": {
+                "scope": scope, "granted_at": NOW.isoformat().replace("+00:00", "Z"),
+                "expires_at": (NOW + timedelta(hours=hours)).isoformat().replace("+00:00", "Z"),
+            }}
+        for scope in (CONSENT_SCOPE, CONSENT_SCOPE_SUBSCRIPTION):
+            self.assertTrue(consent_active(settings(scope), NOW))
+        self.assertFalse(consent_active(settings("selected-groups-other"), NOW))
+        self.assertTrue(subscription_consented(settings(CONSENT_SCOPE_SUBSCRIPTION), NOW))
+        self.assertFalse(subscription_consented(settings(CONSENT_SCOPE), NOW))
+        self.assertFalse(subscription_consented(
+            settings(CONSENT_SCOPE_SUBSCRIPTION), NOW + timedelta(hours=1)))
 
 
 class LockedChatsV2Tests(unittest.TestCase):

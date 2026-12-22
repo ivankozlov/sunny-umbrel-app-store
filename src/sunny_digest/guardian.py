@@ -19,12 +19,19 @@ from .migrate_vault import VaultMigration, MANIFEST_SCHEMA, legacy_inventory, wr
 from .mihomo import MihomoRuntime
 from .relogin import TelegramRelogin
 from .settings import (
+    CONSENT_SCOPE, CONSENT_SCOPE_SUBSCRIPTION,
     validate_configure, validate_consent_expiry, load_settings, load_credentials, consent_active,
 )
 from .storage import Paths, atomic_write_bytes, read_json
 from .vault import Vault
 from .vault_storage import VaultPaths, RECORD_NAMES
 from .vpn_subscription import validate_subscription_url
+
+# Значения поля scope в подписанном продлении согласия → полный scope.
+RENEWAL_SCOPES = {
+    "openrouter": CONSENT_SCOPE,
+    "subscription": CONSENT_SCOPE_SUBSCRIPTION,
+}
 
 
 PROTECTED = {
@@ -188,7 +195,10 @@ class Guardian:
                 raise ValueError("chat selection is invalid")
             payload = {"selection_id": payload["selection_id"], "chat_ids": sorted(ids)}
         elif operation in {"replace_vpn", "extend_chats", "renew_consent", "change_passphrase", "passkey_remove"}:
-            if set(payload) != {"value"}:
+            # Продление согласия с 0.3.7 подписывает и маршрут: scope входит
+            # в нормализованный payload, а значит и в подпись passkey.
+            expected = {"value", "scope"} if operation == "renew_consent" else {"value"}
+            if set(payload) != expected:
                 raise ValueError("operation fields are invalid")
             value = payload["value"]
             if operation == "replace_vpn":
@@ -198,6 +208,8 @@ class Guardian:
                 parse_message_link(value)
             elif operation == "renew_consent":
                 validate_consent_expiry(value, self.engine.clock())
+                if not isinstance(payload["scope"], str) or payload["scope"] not in RENEWAL_SCOPES:
+                    raise ValueError("consent scope is invalid")
             elif operation == "change_passphrase":
                 _phrase(value)
             elif value not in self.vault.snapshot["passkeys"] or len(self.vault.snapshot["passkeys"]) <= 1:
@@ -453,6 +465,10 @@ class Guardian:
             snapshot = self.vault.snapshot
             del snapshot["passkeys"][payload["value"]]
             self.vault.update(snapshot)
+        elif operation == "renew_consent":
+            # Мимо ipc.dispatch: тот остаётся путём V1 для legacy-формы.
+            await self.engine.renew_consent(
+                payload["value"], scope=RENEWAL_SCOPES[payload["scope"]])
         else:
             data = payload if operation in {"configure", "select_chats"} else payload.get("value")
             await dispatch_engine(self.engine, {"command": operation, **({"data": data} if data is not None else {})})

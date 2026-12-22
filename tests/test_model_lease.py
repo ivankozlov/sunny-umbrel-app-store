@@ -4,9 +4,11 @@ import asyncio
 import hashlib
 import io
 import json
+import tempfile
 import unittest
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -93,8 +95,11 @@ class TestBugModelLeaseSuspend20261007(unittest.IsolatedAsyncioTestCase):
             openrouter_key=SimpleNamespace(read_bytes=lambda: b"synthetic-key" * 10),
             known_hosts=SimpleNamespace(read_text=lambda *_: self.value["model_access"]["known_hosts"]),
         )
+        runtime = tempfile.TemporaryDirectory()
+        self.addCleanup(runtime.cleanup)
         guardian = SimpleNamespace(
             engine=SimpleNamespace(paths=paths), jobs=self.broker,
+            paths=SimpleNamespace(runtime_dir=Path(runtime.name)),
             vault=SimpleNamespace(snapshot={"security_epoch": 3}),
             model_seconds_left=policy_check, _gate_pair=(None, None, self.mono, self.boot),
         )
@@ -245,3 +250,37 @@ class TestModelWorkerRequest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response["outcome"], "ok", response)
         self.assertEqual(response["response"], {"answer": expected_hash})
+
+
+class TestBugSubscriptionLease20261221(unittest.IsolatedAsyncioTestCase):
+    """Сон хоста между `ready` релея и записью промпта гасит порцию подписки.
+
+    Звено подписки (0.3.7) проверяет lease после рукопожатия и до первого
+    байта промпта — как `_TunnelHTTPSConnection` на connect/send. Иначе грант,
+    выданный до suspend, выпустил бы промпт на DO после пробуждения."""
+
+    async def test_resume_between_ready_and_write_sends_nothing_and_kills_ssh(self):
+        from sunny_digest import claude_relay
+        from tests.test_claude_relay import FakeRelay
+        from tests.test_job_contracts import subscription_job
+
+        mono, boot = [1000.0], [2000.0]
+        value = subscription_job()
+        value.update(expires_mono=mono[0] + 30, expires_boot=boot[0] + 30)
+        relay = FakeRelay(self, result="hang")
+        decode = claude_relay._decode
+
+        def ready_then_resume(line):
+            decoded = decode(line)
+            boot[0] += 2  # хост спал: BOOTTIME ушёл вперёд, monotonic стоял
+            return decoded
+
+        with patch.multiple("sunny_digest.model_lease", boottime=lambda: boot[0],
+                            time=type("Time", (), {"monotonic": lambda: mono[0]})), \
+                patch("sunny_digest.claude_relay._decode", side_effect=ready_then_resume):
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(relay.fetch(value), 20)
+        record = relay.record()
+        self.assertIs(record["early"], False)
+        self.assertIsNone(record["request"], "prompt bytes reached the relay")
+        self.assertIsNotNone(relay.process.returncode, "ssh child was not reaped")

@@ -195,8 +195,10 @@ def _manual_digest(status: Dict[str, Any]) -> str:
         "failed": "Не удалось подтвердить выпуск. Проверьте статус ниже и повторите запуск.",
     }
     note = f'<p class="notice" role="status">{messages[outcome]}</p>' if outcome in messages else ""
+    route = ("через подписку Claude (при сбое — через OpenRouter)"
+             if status.get("subscription_route") is True else "через OpenRouter")
     return f"""<section class="relogin"><h2>Выпуск вне расписания</h2>{note}
-<p>Sunny обработает новые сообщения через OpenRouter и пришлёт выпуск в «Чаты».
+<p>Sunny обработает новые сообщения {route} и пришлёт выпуск в «Чаты».
 Если новых сообщений нет, выпуск не придёт.</p>
 <p>С 08:00 МСК выпуск засчитывается за сегодня. Подтвердите запуск ключом доступа (passkey).</p>
 <form class="secure-operation" method="post" data-operation="manual_digest">
@@ -214,7 +216,7 @@ def _content(status: Dict[str, Any], csrf: str) -> str:
         recovery = _relogin(status)
         if recovery:
             result.append(f'<section class="relogin">{recovery}</section>')
-        legacy = render_status(status, csrf)
+        legacy = render_status(status, csrf, subscription_choice=True)
         legacy = legacy.replace('<input name="openrouter_model" placeholder="provider/model" required>',
                                 '<input name="openrouter_model" value="anthropic/claude-opus-5.5" readonly>')
         legacy = legacy.replace("изолированный collector", "guardian")

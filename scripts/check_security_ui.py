@@ -44,6 +44,7 @@ class PolicyFixture:
         self.qr_dismissed = False
         self.scanned = threading.Event()
         self.manual_result = None
+        self.subscription_route = False
         self.calls = []
         self.unavailable_reads = 0
         self.identity = {"vault_id": "synthetic-vault", "security_epoch": 0, "policy_revision": 0}
@@ -62,7 +63,8 @@ class PolicyFixture:
                 {"chat_id": -1000000000124, "title": "Второй тестовый чат"}])
         if view and self.relogin:
             result.update(phase="chat_locked", chat_locked=True, monitoring_active=True,
-                          relogin_stage=self.relogin, manual_result=self.manual_result, chats=[])
+                          relogin_stage=self.relogin, manual_result=self.manual_result, chats=[],
+                          subscription_route=self.subscription_route)
         return result
 
     def request(self, command, data=None):
@@ -141,6 +143,11 @@ class PolicyFixture:
             elif grant.operation == "manual_digest":
                 assert grant.payload == {"mark_read": "yes"}
                 self.manual_result = "empty"
+            elif grant.operation == "renew_consent":
+                # The passkey signs the route together with the expiry.
+                assert set(grant.payload) == {"value", "scope"}
+                assert grant.payload["scope"] == "subscription"
+                self.subscription_route = True
             return {**self.status({"view_token": VIEW}), "view_token": VIEW}
         raise ValueError("unsupported fixture command")
 
@@ -312,6 +319,23 @@ async def gate(browser_path, output):
             async with page.expect_navigation():
                 await form.get_by_role("button", name="Сделать выпуск прямо сейчас").click()
             assert await page.get_by_text("Новых сообщений для выпуска нет.", exact=False).is_visible()
+            form = page.locator('form:has(input[value="renew_consent"])')
+            await form.locator("xpath=..").evaluate("element => element.open = true")
+            # Renewal keeps the current route unless the owner picks another one.
+            assert await form.locator('[name="consent_scope"][value="openrouter"]').is_checked()
+            await form.locator('[name="consent_expires_at"]').fill(
+                (datetime.now(timezone.utc) + timedelta(days=7)).isoformat())
+            await form.locator('[name="consent_scope"][value="subscription"]').check()
+            await form.locator('[name="confirm_renew"]').check()
+            async with page.expect_navigation(): await form.locator("button").click()
+            payload = next(data["payload"] for command, data in fixture.calls
+                           if command == "operation_begin" and data["operation"] == "renew_consent")
+            # The paired probe exposes only asserted payload fields; the fixture
+            # itself checks the exact signed field set on finish.
+            assert payload["scope"] == "subscription"
+            assert "<dt>Подписка Claude</dt><dd>включена</dd>" in await page.content()
+            assert await page.locator('[name="consent_scope"][value="subscription"]').is_checked()
+            assert await page.get_by_text("через подписку Claude", exact=False).is_visible()
             await page.set_viewport_size({"width": 1280, "height": 720})
             form = page.locator('form[data-operation="passkey_add"]')
             await form.locator("xpath=..").evaluate("element => element.open = true")
@@ -341,7 +365,7 @@ async def gate(browser_path, output):
             await browser.close()
     finally:
         server.shutdown(); server.server_close(); thread.join(timeout=2)
-    print("Security UI: bootstrap, unlock, configure, selection, Telegram re-login, manual digest, backup passkey and lock/restart recovery passed; one expected restart HTTP 503; wrong origin disabled; no external requests or JavaScript errors.")
+    print("Security UI: bootstrap, unlock, configure, selection, Telegram re-login, manual digest, consent route renewal, backup passkey and lock/restart recovery passed; one expected restart HTTP 503; wrong origin disabled; no external requests or JavaScript errors.")
 
 
 if __name__ == "__main__":

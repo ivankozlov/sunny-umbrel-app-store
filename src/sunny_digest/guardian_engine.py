@@ -33,6 +33,7 @@ from .layout import (
     CHAT_DISPLAY_SCHEMA, DEFAULT_CHAT_EMOJI, ChatMeta, DigestLayout,
     DIGEST_STYLE_SCHEMA, validate_chat_display, validate_chat_display_row,
 )
+from .claude_relay import SUBSCRIPTION_MODEL
 from .openrouter import (
     FALLBACK_MODEL_LABEL, OpenRouterError, create_digest,
     failure_label, render_digest_batches,
@@ -51,12 +52,14 @@ from .settings import (
     MAX_CONSENT_DAYS,
     validate_locked_chats,
     CONSENT_SCOPE,
+    CONSENT_SCOPES,
     consent_active,
     load_credentials,
     load_settings,
     migrate_opus_48_model,
     new_source_id,
     save_initial_config,
+    subscription_consented,
     validate_consent_expiry,
     validate_configure,
 )
@@ -108,10 +111,12 @@ TELEGRAM_SETUP_TIMEOUT_S = 90
 TELEGRAM_DIALOG_TIMEOUT_S = 120
 TELEGRAM_FETCH_TIMEOUT_S = 180
 KEYGEN_TIMEOUT_S = 30
-# Два вызова подряд: отказ основной модели (03.10.2026) и запасная; каждый
-# воркер ограничен WORKER_TIMEOUT_S (210 с с 04.10.2026), общий предел
-# покрывает оба с запасом на запуск процессов.
-OPENROUTER_TIMEOUT_S = 450
+# Предел одной порции на всю цепочку звеньев. С 0.3.7 (подписка Claude Max,
+# 21.12.2026) их до трёх подряд: подписка, Opus через OpenRouter и при его
+# отказе GLM (03.10.2026). Каждый job — до 235 с бюджета плюс до 10 с
+# ожидания reap ACK в JobBroker: 3 × 245 = 735 с, остальное — запас. Раньше
+# здесь стояли 450 с на два вызова, третий не уложился бы.
+OPENROUTER_TIMEOUT_S = 760
 # A bounded number of prompts also bounds the paid work for one attempt.
 MAX_DAILY_DIGEST_BATCHES = 8
 # Пометка в начале выпуска: Иван должен знать, что пересказ сделала не та
@@ -578,6 +583,7 @@ class Collector:
             "vpn_repair_error_type": self._vpn_repair_error_type,
             "telegram_stall_ticks": self._telegram_stall_ticks,
             "vpn_node_origin_known": self._read_node_origin() is not None,
+            "subscription_route": False,
         }
         if self.paths.settings.exists():
             try:
@@ -624,6 +630,9 @@ class Collector:
                             f'{settings["upload"]["port"]}'
                         ),
                         consent_expires_at=settings["consent"]["expires_at"],
+                        # Звено подписки включено согласием V2 и только им.
+                        subscription_route=subscription_consented(
+                            settings, self.clock()),
                     )
                 elif (status["consent_active"]
                       and settings["phase"] == "dialogs_listed"
@@ -655,7 +664,7 @@ class Collector:
                     "last_message_count", "last_through_message_id",
                     "failed_chat_count", "recent_runs",
                     "read_ack_result", "read_ack_error_type",
-                    "last_digest_failure",
+                    "last_digest_failure", "last_subscription_failure",
                 ):
                     if key in previous:
                         status[key] = previous[key]
@@ -687,6 +696,7 @@ class Collector:
                 upload_public_key=None, upload_key_fingerprint=None, model=None,
                 upload_target=None, consent_expires_at=None, phone_masked=None,
                 dialogs=[], selection_id=None, revocation_required=True,
+                subscription_route=False,
             )
         # A locked runtime status must never expose dialog candidates or setup state.
         if status["chat_locked"]:
@@ -710,6 +720,7 @@ class Collector:
             "last_error_type", "last_message_count", "last_through_message_id",
             "failed_chat_count", "revocation_required", "recent_runs",
             "read_ack_result", "read_ack_error_type", "last_digest_failure",
+            "last_subscription_failure", "subscription_route",
             "digest_rich",
             "openrouter_public_key",
             "vpn_configured", "vpn_ready", "vpn_migration_required",
@@ -1713,7 +1724,7 @@ class Collector:
             # следующий владелец не должен видеть историю предыдущей.
             recent_runs=[], failed_chat_count=None,
             read_ack_result=None, read_ack_error_type=None,
-            last_digest_failure=None,
+            last_digest_failure=None, last_subscription_failure=None,
         )
         return result
 
@@ -1755,7 +1766,7 @@ class Collector:
                 last_error_type=None,
                 revocation_required=False,
                 read_ack_result=None, read_ack_error_type=None,
-                last_digest_failure=None,
+                last_digest_failure=None, last_subscription_failure=None,
             )
 
     def _chat_display_map(self, settings: Dict[str, Any]) -> Dict[int, Dict[str, Any]]:
@@ -1837,7 +1848,11 @@ class Collector:
             return self._write_status(last_result="chat_display_saved",
                                       last_error_type=None)
 
-    async def renew_consent(self, expires_at: Any) -> Dict[str, Any]:
+    async def renew_consent(self, expires_at: Any,
+                            scope: str = CONSENT_SCOPE) -> Dict[str, Any]:
+        # scope по умолчанию — V1: legacy-путь ipc.dispatch не меняет маршрут.
+        if scope not in CONSENT_SCOPES:
+            raise ValueError("consent scope is invalid")
         async with self.state_lock:
             self._capture_epoch()
             settings = load_settings(self.paths)
@@ -1846,7 +1861,7 @@ class Collector:
             current = self.clock().astimezone(timezone.utc)
             expires = validate_consent_expiry(expires_at, current)
             settings["consent"] = {
-                "scope": CONSENT_SCOPE,
+                "scope": scope,
                 "granted_at": current.isoformat(timespec="seconds").replace("+00:00", "Z"),
                 "expires_at": expires.isoformat(timespec="seconds").replace("+00:00", "Z"),
             }
@@ -2595,6 +2610,8 @@ class Collector:
         changes: Dict[str, Any] = {}
         digest_error: Optional[str] = None
         manual_limits = {} if manual_read else None
+        subscription_attempts = getattr(
+            self.digest_function, "subscription_attempts", None)
         try:
             result, message_count = await self._run_digest(
                 gate, gate_received_mono, transport, gateway, settings,
@@ -2618,6 +2635,12 @@ class Collector:
         else:
             changes["last_result"] = result
             changes["last_message_count"] = message_count
+        if getattr(self.digest_function, "subscription_attempts",
+                   None) != subscription_attempts:
+            # Звено подписки пробовалось в этом проходе: его итог (отказ или
+            # None после успеха) переживает пустые тики, как отказ выпуска.
+            changes["last_subscription_failure"] = (
+                self.digest_function.last_subscription_failure)
 
         ack_error: Optional[str] = None
         ack_failed = 0
@@ -3235,11 +3258,20 @@ class Collector:
                 if len(usages) > 1:
                     # Sunny reports max(cost, upstream_cost) for one artifact.
                     # Compute that maximum per bill before adding mixed bills.
+                    # Порция подписки Claude Max (0.3.7) счёта не имеет, а не
+                    # потеряла его: в смешанный день cost — сумма счетов
+                    # OpenRouter-порций. OpenRouter-порция без счёта по-прежнему
+                    # делает итог неизвестным.
+                    paid = [usage for part, usage in zip(parts, usages)
+                            if not (getattr(part, "model", None) == SUBSCRIPTION_MODEL
+                                    and usage["cost"] is None
+                                    and usage["upstream_cost"] is None)]
                     bills = [max(value for value in (usage["cost"], usage["upstream_cost"])
                                  if value is not None)
-                             for usage in usages
+                             for usage in paid
                              if usage["cost"] is not None or usage["upstream_cost"] is not None]
-                    llm_usage["cost"] = sum(bills) if len(bills) == len(usages) else None
+                    llm_usage["cost"] = (
+                        sum(bills) if paid and len(bills) == len(paid) else None)
             models = {getattr(part, "model", None) or model_used for part in parts}
             model_used = next(iter(models)) if len(models) == 1 else "multiple"
             if any(getattr(part, "fallback_after_refusal", False) for part in parts):

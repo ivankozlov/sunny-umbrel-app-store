@@ -13,7 +13,8 @@ from sunny_digest.guardian_jobs import JobBroker
 from sunny_digest.job_contracts import (
     JOB_SCHEMA, RESULT_SCHEMA, strict_json, validate_job, validate_result,
 )
-from sunny_digest.openrouter import OPUS_55_MODEL, OpenRouterError
+from sunny_digest.claude_relay import SUBSCRIPTION_MODEL
+from sunny_digest.openrouter import FALLBACK_MODEL, OPUS_55_MODEL, OpenRouterError
 from sunny_digest.model_lease import boottime
 
 
@@ -35,6 +36,14 @@ def result(value):
     return {"schema": RESULT_SCHEMA, "job_id": value["job_id"],
             "security_epoch": value["security_epoch"], "model": value["model"],
             "outcome": "ok", "response": {"answer": {"chats": []}}}
+
+
+def subscription_job():
+    """Job звена подписки: та же форма, но без ключа OpenRouter."""
+    value = job()
+    value["model"] = SUBSCRIPTION_MODEL
+    del value["model_access"]["api_key"]
+    return value
 
 
 class TestJobContracts(unittest.TestCase):
@@ -65,6 +74,59 @@ class TestJobContracts(unittest.TestCase):
         value = result(job()); value.update(outcome="error", failure={"code": "worker_failed", "raw_body": "private"})
         value.pop("response")
         with self.assertRaises(ValueError): validate_result(value)
+
+
+class TestBugSubscriptionJob20261221(unittest.TestCase):
+    """Job подписки Claude Max (0.3.7) не несёт ключа OpenRouter.
+
+    Решение Ивана 21.12.2026: порция Чатов сначала идёт по подписке через
+    релей DO, а OpenRouter остаётся резервом. Набор `model_access` зависит
+    от модели, иначе ключ OpenRouter уехал бы на путь, где он не нужен, или
+    OpenRouter-job ушёл бы без ключа."""
+
+    def test_schemas_are_v2_and_subscription_model_is_approved(self):
+        self.assertEqual(JOB_SCHEMA, "sunny.personal-chats.model-job.v2")
+        self.assertEqual(RESULT_SCHEMA, "sunny.personal-chats.model-result.v2")
+        self.assertEqual(SUBSCRIPTION_MODEL, "claude-opus-5-5")
+        self.assertEqual(validate_job(subscription_job())["model"], SUBSCRIPTION_MODEL)
+
+    def test_subscription_job_with_openrouter_key_is_rejected(self):
+        value = subscription_job()
+        value["model_access"]["api_key"] = "synthetic-model-key"
+        with self.assertRaises(ValueError):
+            validate_job(value)
+
+    def test_openrouter_jobs_without_key_are_rejected(self):
+        for model in (OPUS_55_MODEL, FALLBACK_MODEL):
+            value = job()
+            value["model"] = model
+            self.assertEqual(validate_job(value)["model"], model)
+            del value["model_access"]["api_key"]
+            with self.subTest(model=model), self.assertRaises(ValueError):
+                validate_job(value)
+
+    def test_subscription_job_keeps_the_other_bounds(self):
+        for mutation in (
+                lambda value: value.update(prompt="x" * (96 * 1024 + 1)),
+                lambda value: value.update(timeout_s=211),
+                lambda value: value["model_access"].update(command="shell"),
+                lambda value: value["model_access"].pop("tunnel_key"),
+                lambda value: value["model_access"].update(port=0)):
+            value = subscription_job(); mutation(value)
+            with self.assertRaises(ValueError):
+                validate_job(value)
+
+    def test_subscription_results_pass_the_closed_result_contract(self):
+        value = result(subscription_job())
+        value["response"].update(usage={
+            "prompt_tokens": 10, "completion_tokens": 5, "reasoning_tokens": None,
+            "cost": None, "upstream_cost": None}, meta={"recovered": True})
+        self.assertEqual(validate_result(value)["model"], SUBSCRIPTION_MODEL)
+        failed = result(subscription_job())
+        failed.pop("response")
+        failed.update(outcome="error", failure={
+            "code": "subscription_error", "detail": "daily_limit"})
+        self.assertEqual(validate_result(failed)["failure"]["detail"], "daily_limit")
 
 
 class TestJobBroker(unittest.IsolatedAsyncioTestCase):

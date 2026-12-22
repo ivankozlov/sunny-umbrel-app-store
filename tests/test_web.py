@@ -557,5 +557,88 @@ class TestRecentRunsRendering20260817(unittest.TestCase):
             self.assertNotIn("Журнал прогонов", self._page(rows))
 
 
+
+class TestBugConsentRouteUi20261221(unittest.TestCase):
+    """Выбор маршрута сводки при продлении согласия (Umbrel 0.3.7).
+
+    Решение Ивана 21.12.2026: подписку Claude Max включает продление согласия
+    с passkey. Форма защищённого веба честно описывает оба маршрута и по
+    умолчанию держит текущий; legacy-форма без vault продлевает только V1;
+    строка статуса показывает маршрут и последний отказ подписки."""
+
+    LEGACY_CONFIRM = ("Продлеваю тот же scope: дневной текст в ZDR OpenRouter, "
+                      "mention-фрагменты в Sunny и Telegram read-ACK только для уже "
+                      "зафиксированных групп.")
+
+    def locked(self, **changes):
+        value = status("chat_locked")
+        value.update(changes)
+        return value
+
+    def test_legacy_form_keeps_the_v1_renewal_without_a_route_choice(self):
+        page = render_status(self.locked(subscription_route=True), "a" * 64)
+        self.assertIn(self.LEGACY_CONFIRM, page)
+        self.assertNotIn('name="consent_scope"', page)
+        self.assertNotIn("Подписка Claude", page)
+
+    def test_choice_defaults_to_the_current_route_and_names_both_honestly(self):
+        for route, checked in ((False, "openrouter"), (True, "subscription"), (None, "openrouter")):
+            with self.subTest(route=route):
+                page = render_status(self.locked(subscription_route=route), "a" * 64,
+                                     subscription_choice=True)
+                radios = re.findall(r'<input type="radio" name="consent_scope" value="(\w+)" required( checked)?>', page)
+                self.assertEqual([value for value, _ in radios], ["openrouter", "subscription"])
+                self.assertEqual([value for value, mark in radios if mark], [checked])
+                self.assertNotIn(self.LEGACY_CONFIRM, page)
+                self.assertIn("Только OpenRouter с ZDR. Сервер Sunny текст не видит.", page)
+                self.assertIn("уходит в Anthropic без гарантии ZDR", page)
+                self.assertIn("При сбое — OpenRouter с ZDR.", page)
+                self.assertIn('name="confirm_renew" value="yes" required', page)
+
+    def test_status_row_shows_the_route_and_the_last_subscription_failure(self):
+        failure = {"at": "2026-12-21T05:10:00+00:00", "label": "subscription_error:daily_limit"}
+        page = render_status(self.locked(subscription_route=True, last_subscription_failure=failure),
+                             "a" * 64, subscription_choice=True)
+        self.assertIn("<dt>Подписка Claude</dt><dd>включена · последний отказ "
+                      "<code>2026-12-21T05:10:00+00:00</code> subscription_error:daily_limit</dd>", page)
+        page = render_status(self.locked(subscription_route=False), "a" * 64,
+                             subscription_choice=True)
+        self.assertIn("<dt>Подписка Claude</dt><dd>выключена</dd>", page)
+
+    def test_hostile_failure_values_are_not_rendered(self):
+        for failure in ({"at": "2026-12-21T05:10:00+00:00", "label": "<script>"},
+                        {"at": "<img src=x>", "label": "subscription_error:busy"},
+                        "subscription_error:busy", None):
+            with self.subTest(failure=failure):
+                page = render_status(self.locked(subscription_route="yes",
+                                                 last_subscription_failure=failure),
+                                     "a" * 64, subscription_choice=True)
+                self.assertNotIn("<script>", page)
+                self.assertNotIn("<img", page)
+                self.assertIn("<dt>Подписка Claude</dt><dd>выключена", page)
+        page = render_status(self.locked(last_subscription_failure={
+            "at": "<img src=x>", "label": "subscription_error:busy"}), "a" * 64,
+            subscription_choice=True)
+        self.assertIn("последний отказ <code>—</code> subscription_error:busy", page)
+
+    def test_secure_page_offers_the_choice_and_names_the_manual_route(self):
+        from sunny_digest.secure_web import _content
+        value = self.locked(security_state="unlocked", view_authorized=True,
+                            trusted_origin="https://admin.example.test",
+                            monitoring_active=True, subscription_route=True)
+        page = _content(value, "a" * 64)
+        self.assertIn('name="consent_scope" value="subscription" required checked', page)
+        self.assertIn("через подписку Claude (при сбое — через OpenRouter)", page)
+        value["subscription_route"] = False
+        page = _content(value, "a" * 64)
+        self.assertIn("обработает новые сообщения через OpenRouter и пришлёт", page)
+
+    def test_signed_renewal_sends_the_chosen_scope(self):
+        from pathlib import Path
+        source = (Path(__file__).parent.parent / "src/sunny_digest/security.js").read_text("utf-8")
+        self.assertIn('return ["operation", "renew_consent", '
+                      '{value:values.consent_expires_at,scope:values.consent_scope}]', source)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -454,6 +454,13 @@ content, receiver keys, or rendered runtime configuration.
   in depth and may not replace the per-request guard. Opus must use explicit
   `max_tokens>=32768` so adaptive thinking cannot consume the usable response
   budget: 16384 was nearly exhausted by it once an issue stopped fitting in one message.
+- Since `0.3.7` the Claude Max route (owner's decision of 2026-12-21) is enabled
+  only by the V2 consent scope written by a passkey-signed renewal; V1 stays
+  byte-identical because `0.3.6` compares it exactly. The subscription job has no
+  OpenRouter key; its ssh child (`claude_relay.py`) pins the host key, clears
+  forwardings and talks only to the forced command `chats-claude-v1`. Every
+  classified relay failure passes `before_fallback` once and goes to ZDR
+  OpenRouter Opus, never straight to GLM; cancellation and a failed gate do not.
 - The receiver daily window is exactly 08:00–09:45 inclusive in the fixed
   `Europe/Moscow` timezone announced in its authenticated gate (until 2026-09-13:
   03:00–04:45 in the owner's current IANA timezone), with no same-day catch-up. The

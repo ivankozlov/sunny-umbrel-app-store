@@ -21,6 +21,15 @@ CONSENT_SCOPE = (
     "selected-groups-daily-text-to-zdr-openrouter-native-mention-title-sender-"
     "link-snippet-300-durable-sunny-and-telegram-read-acks"
 )
+# Второй, отдельно подписываемый scope (решение Ивана 21.12.2026): дневной
+# текст сначала уходит по подписке Claude Max через сервер Sunny на DO, где он
+# на время обработки виден в памяти, и только при отказе — в ZDR OpenRouter.
+# V1 не правится тихо: он сверяется строгим равенством, и 0.3.6 читает только
+# его — перед откатом версии согласие возвращают на V1. Setup пишет V1,
+# подписка включается лишь продлением согласия с этим scope.
+CONSENT_SCOPE_SUBSCRIPTION = CONSENT_SCOPE.replace(
+    "zdr-openrouter", "claude-max-via-sunny-do-then-zdr-openrouter")
+CONSENT_SCOPES = frozenset({CONSENT_SCOPE, CONSENT_SCOPE_SUBSCRIPTION})
 MAX_CONSENT_DAYS = 90
 _HOST = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{1,158}$")
@@ -171,7 +180,7 @@ def load_settings(paths: Paths) -> Dict[str, Any]:
         raise ValueError("settings consent is invalid")
     consent = value["consent"]
     if set(consent) != {"scope", "granted_at", "expires_at"} or consent[
-            "scope"] != CONSENT_SCOPE:
+            "scope"] not in CONSENT_SCOPES:
         raise ValueError("settings consent is invalid")
     granted = parse_utc(consent["granted_at"], "consent granted_at")
     expires = parse_utc(consent["expires_at"], "consent expires_at")
@@ -241,7 +250,7 @@ def load_credentials(paths: Paths) -> Dict[str, Any]:
 
 def consent_active(settings: Dict[str, Any], now: datetime) -> bool:
     consent = settings.get("consent")
-    if not isinstance(consent, dict) or consent.get("scope") != CONSENT_SCOPE:
+    if not isinstance(consent, dict) or consent.get("scope") not in CONSENT_SCOPES:
         return False
     try:
         granted = parse_utc(consent.get("granted_at"), "consent_granted_at")
@@ -253,6 +262,12 @@ def consent_active(settings: Dict[str, Any], now: datetime) -> bool:
         granted <= current < expires
         and expires - granted <= timedelta(days=MAX_CONSENT_DAYS)
     )
+
+
+def subscription_consented(settings: Dict[str, Any], now: datetime) -> bool:
+    """Звено подписки разрешено: действующее согласие именно со scope V2."""
+    return (consent_active(settings, now)
+            and settings["consent"]["scope"] == CONSENT_SCOPE_SUBSCRIPTION)
 
 
 def validate_locked_chats(value: Any) -> List[Dict[str, Any]]:

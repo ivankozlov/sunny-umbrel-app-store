@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+from .claude_relay import SUBSCRIPTION_MODEL, fetch_subscription
 from .job_contracts import validate_job, RESULT_SCHEMA
 from .model_lease import require_lease, remaining_lease
 from .openrouter import (
@@ -34,6 +35,13 @@ async def fetch_job(job: dict, scratch: Path) -> dict:
             "identity": base64.b64decode(access["tunnel_key"], validate=True),
             "known_hosts": access["known_hosts"].encode("ascii"),
         }) as files:
+            if job["model"] == SUBSCRIPTION_MODEL:
+                # Звено подписки: тот же ключ туннеля, но ни форварда, ни
+                # HTTP-воркера, ни ключа OpenRouter. Свои таймауты релея
+                # короче lease, отказ возвращается классифицированным.
+                response.update(outcome="ok", response=await fetch_subscription(
+                    job, files["identity"], files["known_hosts"]))
+                return response
             tunnel = OpenRouterTunnel(
                 SimpleNamespace(openrouter_key=files["identity"], known_hosts=files["known_hosts"], guarded_native=True),
                 {"host": access["host"], "port": access["port"]})

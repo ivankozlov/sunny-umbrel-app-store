@@ -75,7 +75,7 @@ def native_guard(context):
     from sunny_digest.version import APP_VERSION, COLLECTOR_VERSION
     files = frozen_context(context)
     if (Path(sunny_digest.__file__).resolve().parent != Path("/app/src/sunny_digest")
-            or (APP_VERSION, COLLECTOR_VERSION) != ("0.3.6", "0.2.1")):
+            or (APP_VERSION, COLLECTOR_VERSION) != ("0.3.7", "0.2.1")):
         raise RuntimeError("production package/version differs")
     expected = {name[4:]: digest for name, digest in files.items() if name.startswith("src/")}
     actual = {str(p.relative_to("/app/src")): hashlib.sha256(p.read_bytes()).hexdigest()
@@ -110,7 +110,7 @@ def snapshot(fixture, guard, result):
         if command == "operation_begin":
             payload = data["payload"]
             value = {"operation": data["operation"], "payload": {
-                key: payload[key] for key in ("telegram_api_id", "openrouter_model", "chat_ids", "step") if key in payload}}
+                key: payload[key] for key in ("telegram_api_id", "openrouter_model", "chat_ids", "step", "scope") if key in payload}}
         calls.append([command, value])
     return {"guard": guard, "state": fixture.state, "phase": fixture.phase,
             "token": fixture.token, "credentials": {key: {"name": value["name"]} for key, value in fixture.credentials.items()},
@@ -119,9 +119,11 @@ def snapshot(fixture, guard, result):
 
 def verify_finish(fixture):
     operations = [data["operation"] for command, data in fixture.calls if command == "operation_begin"]
-    expected = ["unlock", "configure", "select_chats"] + ["telegram_relogin"] * 6 + ["manual_digest", "passkey_add", "lock"]
+    expected = ["unlock", "configure", "select_chats"] + ["telegram_relogin"] * 6 + [
+        "manual_digest", "renew_consent", "passkey_add", "lock"]
     if (fixture.state != "locked" or fixture.phase != "configured" or operations != expected
             or fixture.relogin != "done" or fixture.manual_result != "empty"
+            or fixture.subscription_route is not True
             or {row["name"] for row in fixture.credentials.values()} != {"Main synthetic passkey", "Backup synthetic passkey"}
             or len(fixture.credentials) != 2 or fixture.unavailable_reads != 0):
         raise ValueError("native UI sequence incomplete")

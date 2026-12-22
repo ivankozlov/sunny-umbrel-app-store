@@ -487,5 +487,65 @@ class GuardianTests(unittest.TestCase):
                 asyncio.run(run(target, failure))
 
 
+class RouteEngine(Engine):
+    def __init__(self, paths, *, monotonic, **kwargs):
+        super().__init__(paths, monotonic=monotonic, **kwargs)
+        self.clock = lambda: NOW
+
+    async def renew_consent(self, expires_at, scope="legacy-default"):
+        self.calls.append(("renew_consent", expires_at, scope))
+        return {}
+
+
+class TestBugSignedConsentRoute20261221(unittest.TestCase):
+    """Маршрут сводки входит в подписанное продление согласия (Umbrel 0.3.7).
+
+    Решение Ивана 21.12.2026: подписку Claude Max включает продление согласия
+    с passkey. Поле scope обязано попасть в нормализованный payload, который
+    подписывает passkey, и принимать только openrouter или subscription;
+    guardian зовёт движок напрямую, legacy-dispatch остаётся путём V1."""
+
+    setUp = GuardianTests.setUp
+    tearDown = GuardianTests.tearDown
+    guardian = GuardianTests.guardian
+    bootstrap = GuardianTests.bootstrap
+    unlock = GuardianTests.unlock
+
+    def test_scope_is_signed_and_reaches_the_engine_as_a_full_scope(self):
+        from sunny_digest.settings import CONSENT_SCOPE, CONSENT_SCOPE_SUBSCRIPTION
+        async def run():
+            guardian = self.guardian(RouteEngine)
+            await self.bootstrap(guardian); await self.unlock(guardian)
+            for short, full in (("subscription", CONSENT_SCOPE_SUBSCRIPTION),
+                                ("openrouter", CONSENT_SCOPE)):
+                payload = {"value": "2026-08-10T00:00:00Z", "scope": short}
+                with patch.object(self.auth, "begin_operation",
+                                  wraps=self.auth.begin_operation) as spy:
+                    begin = await guardian.begin({"operation": "renew_consent", "payload": payload})
+                self.assertEqual(spy.call_args.kwargs["normalized_payload"], payload)
+                await guardian.finish({"challenge_id": begin["challenge_id"],
+                                       "credential": assertion(begin["public_key"]["challenge"], self.key)})
+                self.assertEqual(guardian.engine.calls[-1],
+                                 ("renew_consent", "2026-08-10T00:00:00Z", full))
+        asyncio.run(run())
+
+    def test_payload_without_a_valid_scope_is_refused_before_signing(self):
+        async def run():
+            guardian = self.guardian(RouteEngine)
+            await self.bootstrap(guardian); await self.unlock(guardian)
+            value = "2026-08-10T00:00:00Z"
+            for payload in ({"value": value}, {"value": value, "scope": "claude"},
+                            {"value": value, "scope": ["subscription"]},
+                            {"value": value, "scope": "subscription", "extra": 1}):
+                with self.subTest(payload=payload), patch.object(
+                        self.auth, "begin_operation") as spy:
+                    with self.assertRaises(ValueError):
+                        await guardian.begin({"operation": "renew_consent", "payload": payload})
+                    spy.assert_not_called()
+            self.assertFalse(any(call[0] == "renew_consent" for call in guardian.engine.calls
+                                 if isinstance(call, tuple)))
+        asyncio.run(run())
+
+
 if __name__ == "__main__":
     unittest.main()
