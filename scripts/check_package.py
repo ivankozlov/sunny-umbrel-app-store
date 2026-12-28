@@ -697,11 +697,11 @@ def main() -> int:
     checks.require(re.search(r"(?m)^pyyaml==6\.0\.3\s*\\$",
                              requirements) is not None,
                    "requirements lock must contain the Clash YAML parser")
-    checks.require(re.search(r"(?m)^cryptography==46\.0\.5$", requirements_input) is not None,
+    checks.require(re.search(r"(?m)^cryptography==51\.0\.1$", requirements_input) is not None,
                    "requirements input must pin cryptography for Vault")
     checks.require(re.search(r"(?m)^webauthn==2\.7\.1$", requirements_input) is not None,
                    "requirements input must pin WebAuthn")
-    checks.require(re.search(r"(?m)^cryptography==46\.0\.5\s*\\$", requirements) is not None,
+    checks.require(re.search(r"(?m)^cryptography==51\.0\.1\s*\\$", requirements) is not None,
                    "requirements lock must contain cryptography")
     checks.require(re.search(r"(?m)^webauthn==2\.7\.1\s*\\$", requirements) is not None,
                    "requirements lock must contain WebAuthn")

@@ -33,8 +33,11 @@ with open(os.environ["FAKE_RELAY"]) as stream:
 record = {"argv": sys.argv[1:], "pid": os.getpid(), "early": None,
           "request": None, "eof_before_result": None}
 def save():
-    with open(config["log"], "w") as stream:
+    # Тест отмены читает журнал, пока фейковый ssh ещё работает.
+    tmp = config["log"] + ".tmp"
+    with open(tmp, "w") as stream:
         json.dump(record, stream)
+    os.replace(tmp, config["log"])
 save()
 time.sleep(0.15)
 record["early"] = bool(select.select([0], [], [], 0)[0])

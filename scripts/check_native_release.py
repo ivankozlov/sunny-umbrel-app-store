@@ -137,7 +137,7 @@ def audit_native(context, architecture, uid, *, bridge=False):
     manifest = audit_context(context)
     if (os.getuid() != uid or uid not in (1000, 1001)
             or Path(sunny_digest.__file__).resolve().parent != Path("/app/src/sunny_digest")
-            or (APP_VERSION, COLLECTOR_VERSION) != ("0.3.7", "0.2.1")):
+            or (APP_VERSION, COLLECTOR_VERSION) != ("0.3.8", "0.2.1")):
         raise RuntimeError("production image/role differs")
     audit_image(manifest, Path("/app/src"), Path("/app/requirements.txt"))
     audit_process(Path("/proc/self/status").read_text(), Path("/proc/self/limits").read_text(), uid)

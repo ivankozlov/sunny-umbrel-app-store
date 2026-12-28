@@ -13,7 +13,7 @@ import sys
 import zlib
 
 TOOL_PACKAGES = {"pip", "setuptools", "wheel"}
-UI_PACKAGES = {"playwright": "1.58.0", "pyee": "13.0.1", "greenlet": "3.5.6", "typing-extensions": "4.16.0", "pillow": "12.3.0"}
+UI_PACKAGES = {"playwright": "1.58.0", "pyee": "13.0.1", "greenlet": "3.5.6", "typing-extensions": "4.16.0", "pillow": "13.0.0"}
 
 
 def packages():

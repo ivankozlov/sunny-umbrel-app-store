@@ -576,7 +576,7 @@ the next authorized read pass rechecks topics without replaying a successful
 group receipt. Manual runs still require opt-in and stop at the accepted
 issue boundaries. Mention badges, the morning window and the vault are unchanged.
 
-The disabled `0.3.7` candidate adds an opt-in Claude Max subscription route.
+Version `0.3.7` added an opt-in Claude Max subscription route.
 Renewing consent with the passkey chooses the route: either ZDR OpenRouter only,
 or the owner's Claude subscription first through a forced-command relay on the
 Sunny server, where the day's text stays in memory and reaches Anthropic without
@@ -585,6 +585,10 @@ and falls back to ZDR OpenRouter Opus; GLM still follows only an Opus refusal.
 The status shows the route and the last relay failure. Choose "OpenRouter only"
 before rolling back below `0.3.7`: older versions reject the subscription scope.
 The collector wire remains `0.2.1`.
+
+Version `0.3.8` updates cryptography, pyOpenSSL and pyasn1. The vault format,
+passkey settings and collector wire `0.2.1` stay the same. Unlock the vault
+after updating to resume daily digests.
 
 Never overwrite a version tag, use a mutable tag without its digest, or enable the
 app before both the repository and image are available through the explicitly approved
